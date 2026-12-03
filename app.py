@@ -31,13 +31,12 @@ html, body, [class*="css"] {font-family: 'Cairo', sans-serif;}
 """, unsafe_allow_html=True)
 
 st.title("📦 متابعة محمد قطان - نظام إدارة المخازن والجرد الذكي")
-st.caption("جرد الأصناف مباشرة + مقارنة المحل والمخزن والمناقلة + معادلة الجرد اليومي + تقرير الأسبوع")
+st.caption("النظام المبسط: جرد أصناف المخزن مباشرة + معادلة الجرد اليومي + تقرير الأسبوع")
 
 main_mode = st.sidebar.radio(
     "📂 الأقسام الرئيسية:",
     [
         "🛒 جرد الأصناف والكميات",
-        "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)",
         "🧮 معادلة الجرد اليومي المدمج",
         "✅ تقرير ومجموعات جرد الأسبوع"
     ]
@@ -56,44 +55,6 @@ def format_code_as_text(val):
         pass
     return val_str
 
-def clean_tiny_float(val, tol=1e-4):
-    try:
-        num = float(val)
-        if pd.isna(num):
-            return 0.0
-        return 0.0 if abs(num) < tol else round(num, 3)
-    except Exception:
-        return 0.0
-
-def load_inventory_csv_or_excel(uploaded_file):
-    if uploaded_file.name.lower().endswith(".csv"):
-        df = pd.read_csv(uploaded_file, encoding="utf-8-sig", dtype=str)
-    else:
-        df = pd.read_excel(uploaded_file, dtype=str)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    code_col = next((c for c in df.columns if c.lower() in ["code", "كود", "رمز"]), None)
-    barcode_col = next((c for c in df.columns if c.lower() in ["barcode", "باركود"]), None)
-    detail_col = next((c for c in df.columns if c.lower() in ["detail", "صنف", "اسم الصنف", "اسم", "مادة"]), None)
-    sys_col = next((c for c in df.columns if c.lower() in ["systemqty", "كمية نظام", "الكمية الحالية", "دفترية"]), None)
-    act_col = next((c for c in df.columns if c.lower() in ["actualqty", "الكمية الفعلية", "فعلي"]), None)
-
-    if detail_col is None:
-        detail_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
-    if sys_col is None:
-        sys_col = df.columns[-3] if len(df.columns) >= 3 else df.columns[-1]
-    if act_col is None:
-        act_col = df.columns[-2] if len(df.columns) >= 2 else df.columns[-1]
-
-    out = pd.DataFrame()
-    out["Code"] = df[code_col].apply(format_code_as_text) if code_col else ""
-    out["Barcode"] = df[barcode_col].apply(format_code_as_text) if barcode_col else ""
-    out["Detail"] = df[detail_col].astype(str).str.strip()
-    out["SystemQty"] = df[sys_col].apply(clean_tiny_float)
-    out["ActualQty"] = df[act_col].apply(clean_tiny_float)
-    out = out[out["Detail"] != ""].copy()
-    return out
-
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -101,179 +62,99 @@ def convert_df_to_excel(df_to_export):
     return output.getvalue()
 
 # ---------------------------------------------------------
-# 1. قسم جرد الأصناف والكميات
+# 1. قسم جرد الأصناف والكميات (مباشرة من ملف كميات.xlsx بدون PDF)
 # ---------------------------------------------------------
 if main_mode == "🛒 جرد الأصناف والكميات":
-    st.subheader("🛒 جرد أصناف المخزن أو المحل (عرض كميات النظام وإدخال الكمية الفعلية)")
-    qty_file = st.file_uploader("📁 ارفع ملف الجرد (CSV أو Excel):", type=["csv", "xlsx", "xls"])
+    st.subheader("🛒 جرد أصناف المخزن (عرض كميات النظام وإدخال الكمية الفعلية)")
+    st.caption("ارفع ملف `كميات.xlsx` لعرض الأصناف وأكوادها وكميات النظام مباشرة مع خانة لإدخال الكمية الفعلية.")
 
+    qty_file = st.file_uploader("📁 ارفع ملف كميات المخزن (كميات.xlsx):", type=["xlsx", "xls"])
+
+    df_qty = None
     if qty_file is not None:
         try:
-            df_qty = load_inventory_csv_or_excel(qty_file)
-            st.success(f"تم قراءة الملف بنجاح! عدد الأصناف: {len(df_qty)}")
-            st.markdown("---")
-            inventory_data = []
-
-            for i, row in df_qty.iterrows():
-                item_name = row["Detail"]
-                item_code = row["Code"] if row["Code"] else (row["Barcode"] if row["Barcode"] else f"PRD-{i+1}")
-                system_qty = row["SystemQty"]
-
-                with st.container():
-                    st.markdown(f"""
-                    <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
-                        <h4 style="margin: 0; color: #38bdf8;">📦 الكود: {item_code} | {item_name}</h4>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-                    col_sys, col_act = st.columns([1, 1])
-                    with col_sys:
-                        st.metric("كمية النظام", f"{system_qty}")
-                    with col_act:
-                        actual_qty = st.number_input("الكمية الفعلية", min_value=0.0, step=1.0, value=float(row["ActualQty"]), key=f"act_{i}")
-
-                inventory_data.append({
-                    "م": len(inventory_data) + 1,
-                    "كود الصنف": item_code,
-                    "اسم الصنف": item_name,
-                    "كمية النظام": system_qty,
-                    "الكمية الفعلية": actual_qty
-                })
-                st.markdown("---")
-
-            if st.button("💾 حفظ وتصدير تقرير الجرد (Excel)"):
-                df_result = pd.DataFrame(inventory_data)
-                excel_bytes = convert_df_to_excel(df_result)
-                st.download_button(
-                    "📥 تحميل تقرير الجرد (Excel)",
-                    excel_bytes,
-                    "تقرير_الجرد.xlsx",
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
+            df_qty = pd.read_excel(qty_file)
+            df_qty.columns = [str(c).strip() for c in df_qty.columns]
+            st.success("تم قراءة ملف الكميات بنجاح!")
         except Exception as e:
             st.error(f"خطأ في قراءة الملف: {e}")
-    else:
-        st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
-# ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (مناقلة وتسوية)
-# ---------------------------------------------------------
-elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
-    st.subheader("🔄 مقارنة جرد المخزن وجرد المحل (جرد نظام فوق / جرد المخزن تحت / مناقلة)")
-    st.caption("جرد المحل يُعالج كـ **تسوية**، وجرد المخزن يُعالج كـ **مناقلة**.")
+    if df_qty is not None:
+        # اكتشاف أعمدة الكود، الصنف، والكمية تلقائياً
+        code_col = None
+        item_col = None
+        qty_col = None
 
-    col_up1, col_up2 = st.columns(2)
-    with col_up1:
-        shop_file = st.file_uploader("🏪 ارفع ملف جرد المحل (فوق - تسوية):", type=["csv", "xlsx", "xls"], key="shop_comp")
-    with col_up2:
-        wh_file = st.file_uploader("🏭 ارفع ملف جرد المخزن (تحت - مناقلة):", type=["csv", "xlsx", "xls"], key="wh_comp")
+        for col in df_qty.columns:
+            c_lower = col.lower()
+            if any(k in c_lower for k in ["code", "كود"]):
+                code_col = col
+            if any(k in c_lower for k in ["صنف", "اسم", "مادة", "detail", "name", "item"]):
+                if item_col is None:
+                    item_col = col
+            if any(k in c_lower for k in ["كمية", "كميه", "نظام", "حالية", "متاحة", "qty", "quantity", "stock"]):
+                if qty_col is None:
+                    qty_col = col
 
-    if shop_file is not None and wh_file is not None:
-        try:
-            df_shop = load_inventory_csv_or_excel(shop_file)
-            df_wh = load_inventory_csv_or_excel(wh_file)
+        # بدائل احتياطية إذا لم تتطابق الأسماء
+        if item_col is None:
+            item_col = df_qty.columns[1] if len(df_qty.columns) > 1 else df_qty.columns[0]
+        if qty_col is None:
+            qty_col = df_qty.columns[-1]
 
-            shop_sys_total = clean_tiny_float(df_shop["SystemQty"].sum())
-            shop_act_total = clean_tiny_float(df_shop["ActualQty"].sum())
-            wh_sys_total = clean_tiny_float(df_wh["SystemQty"].sum())
-            wh_act_total = clean_tiny_float(df_wh["ActualQty"].sum())
+        df_qty = df_qty.dropna(subset=[item_col]).copy()
+        
+        st.markdown("---")
+        inventory_data = []
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("جرد نظام فوق (المحل)", f"{shop_sys_total}")
-            m2.metric("جرد المخزن تحت (النظام)", f"{wh_sys_total}")
-            m3.metric("فعلي فوق (المحل)", f"{shop_act_total}")
-            m4.metric("فعلي تحت (المخزن)", f"{wh_act_total}")
+        for i, row in df_qty.iterrows():
+            item_name = str(row[item_col]).strip() if pd.notna(row[item_col]) else ""
+            item_code = str(row[code_col]).strip() if (code_col and pd.notna(row[code_col])) else f"PRD-{i+1}"
+            system_qty = float(row[qty_col]) if pd.notna(row[qty_col]) else 0.0
 
-            # دمج الأصناف بالباركود أولاً ثم باسم الصنف
-            df_shop["MatchKey"] = df_shop.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
-            df_wh["MatchKey"] = df_wh.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
+            with st.container():
+                st.markdown(f"""
+                <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
+                    <h4 style="margin: 0; color: #38bdf8;">📦 الكود: {item_code} | {item_name}</h4>
+                </div>
+                """, unsafe_allow_html=True)
 
-            shop_grp = df_shop.groupby("MatchKey", as_index=False).agg({
-                "Code": "first",
-                "Barcode": "first",
-                "Detail": "first",
-                "SystemQty": "sum",
-                "ActualQty": "sum"
-            }).rename(columns={"SystemQty": "نظام_المحل_فوق", "ActualQty": "فعلي_المحل_فوق"})
+                col_sys, col_act = st.columns([1, 1])
+                with col_sys:
+                    st.metric("كمية النظام", f"{system_qty}")
+                with col_act:
+                    actual_qty = st.number_input("الكمية الفعلية", min_value=0.0, step=1.0, key=f"act_{i}")
 
-            wh_grp = df_wh.groupby("MatchKey", as_index=False).agg({
-                "Code": "first",
-                "Barcode": "first",
-                "Detail": "first",
-                "SystemQty": "sum",
-                "ActualQty": "sum"
-            }).rename(columns={"SystemQty": "نظام_المخزن_تحت", "ActualQty": "فعلي_المخزن_تحت"})
+            inventory_data.append({
+                "م": i + 1,
+                "كود الصنف": item_code,
+                "اسم الصنف": item_name,
+                "كمية النظام": system_qty,
+                "الكمية الفعلية": actual_qty
+            })
+            st.markdown("---")
 
-            merged = pd.merge(shop_grp, wh_grp, on="MatchKey", how="outer", suffixes=("_shop", "_wh"))
-            merged["الباركود"] = merged["Barcode_shop"].fillna(merged["Barcode_wh"]).fillna("")
-            merged["اسم الصنف"] = merged["Detail_shop"].fillna(merged["Detail_wh"]).fillna("")
-            merged["نظام_المحل_فوق"] = merged["نظام_المحل_فوق"].fillna(0.0).apply(clean_tiny_float)
-            merged["فعلي_المحل_فوق"] = merged["فعلي_المحل_فوق"].fillna(0.0).apply(clean_tiny_float)
-            merged["نظام_المخزن_تحت"] = merged["نظام_المخزن_تحت"].fillna(0.0).apply(clean_tiny_float)
-            merged["فعلي_المخزن_تحت"] = merged["فعلي_المخزن_تحت"].fillna(0.0).apply(clean_tiny_float)
-
-            # حساب تسوية المحل ومقترح المناقلة من المخزن
-            merged["تسوية_المحل"] = (merged["فعلي_المحل_فوق"] - merged["نظام_المحل_فوق"]).apply(clean_tiny_float)
-            merged["فرق_المخزن"] = (merged["فعلي_المخزن_تحت"] - merged["نظام_المخزن_تحت"]).apply(clean_tiny_float)
-
-            def calc_transfer(row):
-                # إذا كان المحل لديه عجز أو يحتاج لتعويض وهناك رصيد متاح في المخزن
-                needed_for_shop = max(0.0, -row["تسوية_المحل"])
-                available_in_wh = max(0.0, row["فعلي_المخزن_تحت"])
-                if needed_for_shop > 0 and available_in_wh > 0:
-                    qty = min(needed_for_shop, available_in_wh)
-                    return f"مناقلة للمحل: {clean_tiny_float(qty)}"
-                if row["تسوية_المحل"] != 0:
-                    return "تسوية محل فقط"
-                if row["فرق_المخزن"] != 0:
-                    return "مراجعة جرد المخزن"
-                return "مظبوط"
-
-            merged["إجراء المناقلة / التسوية"] = merged.apply(calc_transfer, axis=1)
-
-            total_sys_diff = clean_tiny_float(wh_sys_total - shop_sys_total)
-            total_act_diff = clean_tiny_float(wh_act_total - shop_act_total)
-
-            st.markdown("### 📊 مقارنة الإجمالي")
-            if total_sys_diff == 0 and total_act_diff == 0:
-                st.success(f"الإجمالي مظبوط تماماً! (فرق النظام = {total_sys_diff} | فرق الفعلي = {total_act_diff})")
-            else:
-                st.warning(
-                    f"الإجمالي غير متطابق: فرق النظام (المخزن تحت - المحل فوق) = **{total_sys_diff}** | "
-                    f"فرق الفعلي (المخزن تحت - المحل فوق) = **{total_act_diff}**"
-                )
-
-            comp_table = merged[[
-                "الباركود",
-                "اسم الصنف",
-                "نظام_المحل_فوق",
-                "فعلي_المحل_فوق",
-                "نظام_المخزن_تحت",
-                "فعلي_المخزن_تحت",
-                "تسوية_المحل",
-                "إجراء المناقلة / التسوية"
-            ]]
-
-            st.dataframe(comp_table, use_container_width=True, hide_index=True)
-
-            excel_bytes = convert_df_to_excel(comp_table)
+        if st.button("💾 حفظ وتصدير تقرير الجرد (Excel)"):
+            df_result = pd.DataFrame(inventory_data)
+            excel_bytes = convert_df_to_excel(df_result)
             st.download_button(
-                "📥 تحميل تقرير المقارنة والمناقلة (Excel)",
+                "📥 تحميل تقرير الجرد (Excel)",
                 excel_bytes,
-                "مقارنة_المخزن_والمحل_والمناقلة.xlsx",
+                "تقرير_جرد_المخزن.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
-        except Exception as e:
-            st.error(f"حدث خطأ أثناء المقارنة: {e}")
     else:
-        st.info("👈 ارفع ملف جرد المحل وملف جرد المخزن معاً لعرض المقارنة وحساب المناقلة.")
+        st.info("👈 يرجى رفع ملف `كميات.xlsx` أعلاه لعرض أصناف المخزن مباشرة.")
 
 # ---------------------------------------------------------
-# 3. معادلة الجرد اليومي المدمج
+# 2. معادلة الجرد اليومي المدمج
 # ---------------------------------------------------------
 elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج (رمز الصنف، اسم الصنف، والكمية)")
-    master_file = st.file_uploader("📁 1. ارفع الملف الأساسي (رمز المادة.xlsx):", type=["xlsx", "xls", "csv"])
+    st.caption("ارفع أولاً ملف (رمز المادة الأساسي)، ثم ارفع ملفات الجرد اليومي لاستخراج التقارير بالصيغة المطلوبة.")
+
+    master_file = st.file_uploader("📁 1. ارفع الملف الأساسي (رمز المادة.xlsx):", type=["xlsx", "xls"])
+
     eq_files = st.file_uploader(
         "📁 2. ارفع ملفات الجرد اليومي دفعة واحدة:",
         type=["xlsx", "xls", "csv"],
@@ -283,7 +164,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     master_name_to_code = {}
     if master_file is not None:
         try:
-            df_m = pd.read_csv(master_file, encoding="utf-8-sig") if master_file.name.lower().endswith(".csv") else pd.read_excel(master_file)
+            df_m = pd.read_excel(master_file)
             for val in df_m.iloc[:, 0].dropna():
                 val_str = str(val).strip()
                 if '-' in val_str:
@@ -299,7 +180,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
         try:
             eq_dfs = []
             for ef in eq_files:
-                if ef.name.lower().endswith(".csv"):
+                if ef.name.endswith(".csv"):
                     df_t = pd.read_csv(ef, encoding="utf-8-sig", dtype=str)
                 else:
                     df_t = pd.read_excel(ef, dtype=str)
@@ -344,15 +225,61 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
             eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0)
             eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0)
 
-            st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح!")
-            st.dataframe(eq_agg, use_container_width=True, hide_index=True)
-            excel_data = convert_df_to_excel(eq_agg)
-            st.download_button("📥 تحميل إجمالي الجرد (Excel)", excel_data, "اجمالي_الجرد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
+
+            eq_tab1, eq_tab2, eq_tab3, eq_tab4, eq_tab5 = st.tabs([
+                "📋 إجمالي الجرد المدمج",
+                "➕ أصناف الزيادة",
+                "📉 أصناف الفقد (العجز)",
+                "📌 رمز الصنف + اسم الصنف + كمية الزيادة",
+                "📌 رمز الصنف + اسم الصنف + كمية الفقد"
+            ])
+
+            with eq_tab1:
+                st.subheader("📋 إجمالي الجرد المدمج")
+                st.dataframe(eq_agg, use_container_width=True, hide_index=True)
+                excel_data = convert_df_to_excel(eq_agg)
+                st.download_button("📥 تحميل إجمالي الجرد (Excel)", excel_data, "اجمالي_الجرد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab2:
+                st.subheader("➕ الأصناف التي بها زيادة")
+                df_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0].copy()
+                st.dataframe(df_surplus, use_container_width=True, hide_index=True)
+                if not df_surplus.empty:
+                    excel_data = convert_df_to_excel(df_surplus)
+                    st.download_button("📥 تحميل تقرير الزيادة (Excel)", excel_data, "اصناف_الزيادة.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab3:
+                st.subheader("📉 الأصناف التي بها فقد أو عجز")
+                df_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0].copy()
+                st.dataframe(df_short, use_container_width=True, hide_index=True)
+                if not df_short.empty:
+                    excel_data = convert_df_to_excel(df_short)
+                    st.download_button("📥 تحميل تقرير الفقد (Excel)", excel_data, "اصناف_الفقد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab4:
+                st.subheader("📌 رمز الصنف + اسم الصنف + كمية الزيادة")
+                df_code_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الزيادة"]].copy()
+                st.dataframe(df_code_surplus, use_container_width=True, hide_index=True)
+                if not df_code_surplus.empty:
+                    excel_data = convert_df_to_excel(df_code_surplus)
+                    st.download_button("📥 تحميل تقرير الزيادة (رمز واسم وكمية)", excel_data, "رمز_واسم_وكمية_الزيادة.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab5:
+                st.subheader("📌 رمز الصنف + اسم الصنف + كمية الفقد (العجز)")
+                df_code_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الفقد (العجز)"]].copy()
+                st.dataframe(df_code_short, use_container_width=True, hide_index=True)
+                if not df_code_short.empty:
+                    excel_data = convert_df_to_excel(df_code_short)
+                    st.download_button("📥 تحميل تقرير الفقد (رمز واسم وكمية)", excel_data, "رمز_واسم_وكمية_الفقد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
         except Exception as e:
             st.error(f"حدث خطأ أثناء معالجة معادلة الجرد: {e}")
+    else:
+        st.info("👈 يرجى رفع الملف الأساسي (رمز المادة) أولاً، ثم رفع ملفات الجرد اليومي لتظهر النتائج فوراً.")
 
 # ---------------------------------------------------------
-# 4. تقرير ومجموعات جرد الأسبوع
+# 3. تقرير ومجموعات جرد الأسبوع
 # ---------------------------------------------------------
 else:
     st.subheader("✅ جدول ومجموعات جرد الأسبوع (متابعة محمد قطان)")
