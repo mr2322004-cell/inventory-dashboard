@@ -184,7 +184,6 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             m3.metric("فعلي فوق (المحل)", f"{shop_act_total}")
             m4.metric("فعلي تحت (المخزن)", f"{wh_act_total}")
 
-            # دمج الأصناف بالباركود أولاً ثم باسم الصنف
             df_shop["MatchKey"] = df_shop.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
             df_wh["MatchKey"] = df_wh.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
 
@@ -212,12 +211,10 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             merged["نظام_المخزن_تحت"] = merged["نظام_المخزن_تحت"].fillna(0.0).apply(clean_tiny_float)
             merged["فعلي_المخزن_تحت"] = merged["فعلي_المخزن_تحت"].fillna(0.0).apply(clean_tiny_float)
 
-            # حساب تسوية المحل ومقترح المناقلة من المخزن
             merged["تسوية_المحل"] = (merged["فعلي_المحل_فوق"] - merged["نظام_المحل_فوق"]).apply(clean_tiny_float)
             merged["فرق_المخزن"] = (merged["فعلي_المخزن_تحت"] - merged["نظام_المخزن_تحت"]).apply(clean_tiny_float)
 
             def calc_transfer(row):
-                # إذا كان المحل لديه عجز أو يحتاج لتعويض وهناك رصيد متاح في المخزن
                 needed_for_shop = max(0.0, -row["تسوية_المحل"])
                 available_in_wh = max(0.0, row["فعلي_المخزن_تحت"])
                 if needed_for_shop > 0 and available_in_wh > 0:
@@ -269,7 +266,7 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
         st.info("👈 ارفع ملف جرد المحل وملف جرد المخزن معاً لعرض المقارنة وحساب المناقلة.")
 
 # ---------------------------------------------------------
-# 3. معادلة الجرد اليومي المدمج
+# 3. معادلة الجرد اليومي المدمج (بدون جدول الإجمالي المدمج)
 # ---------------------------------------------------------
 elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج (رمز الصنف، اسم الصنف، والكمية)")
@@ -344,12 +341,51 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
             eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0)
             eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0)
 
-            st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح!")
-            st.dataframe(eq_agg, use_container_width=True, hide_index=True)
-            excel_data = convert_df_to_excel(eq_agg)
-            st.download_button("📥 تحميل إجمالي الجرد (Excel)", excel_data, "اجمالي_الجرد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
+
+            eq_tab1, eq_tab2, eq_tab3, eq_tab4 = st.tabs([
+                "➕ أصناف الزيادة",
+                "📉 أصناف الفقد (العجز)",
+                "📌 رمز الصنف + اسم الصنف + كمية الزيادة",
+                "📌 رمز الصنف + اسم الصنف + كمية الفقد"
+            ])
+
+            with eq_tab1:
+                st.subheader("➕ الأصناف التي بها زيادة")
+                df_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0].copy()
+                st.dataframe(df_surplus, use_container_width=True, hide_index=True)
+                if not df_surplus.empty:
+                    excel_data = convert_df_to_excel(df_surplus)
+                    st.download_button("📥 تحميل تقرير الزيادة (Excel)", excel_data, "اصناف_الزيادة.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab2:
+                st.subheader("📉 الأصناف التي بها فقد أو عجز")
+                df_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0].copy()
+                st.dataframe(df_short, use_container_width=True, hide_index=True)
+                if not df_short.empty:
+                    excel_data = convert_df_to_excel(df_short)
+                    st.download_button("📥 تحميل تقرير الفقد (Excel)", excel_data, "اصناف_الفقد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab3:
+                st.subheader("📌 رمز الصنف + اسم الصنف + كمية الزيادة")
+                df_code_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الزيادة"]].copy()
+                st.dataframe(df_code_surplus, use_container_width=True, hide_index=True)
+                if not df_code_surplus.empty:
+                    excel_data = convert_df_to_excel(df_code_surplus)
+                    st.download_button("📥 تحميل تقرير الزيادة (رمز واسم وكمية)", excel_data, "رمز_واسم_وكمية_الزيادة.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+            with eq_tab4:
+                st.subheader("📌 رمز الصنف + اسم الصنف + كمية الفقد (العجز)")
+                df_code_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الفقد (العجز)"]].copy()
+                st.dataframe(df_code_short, use_container_width=True, hide_index=True)
+                if not df_code_short.empty:
+                    excel_data = convert_df_to_excel(df_code_short)
+                    st.download_button("📥 تحميل تقرير الفقد (رمز واسم وكمية)", excel_data, "رمز_واسم_وكمية_الفقد.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
         except Exception as e:
             st.error(f"حدث خطأ أثناء معالجة معادلة الجرد: {e}")
+    else:
+        st.info("👈 يرجى رفع الملف الأساسي (رمز المادة) أولاً، ثم رفع ملفات الجرد اليومي لتظهر النتائج فوراً.")
 
 # ---------------------------------------------------------
 # 4. تقرير ومجموعات جرد الأسبوع
