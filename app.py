@@ -156,10 +156,10 @@ if main_mode == "🛒 جرد الأصناف والكميات":
         st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
 # ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (مناقلة وتسوية)
+# 2. مقارنة المخزن والمحل (مناقلة وتسوية + مقارنة الإجماليات)
 # ---------------------------------------------------------
 elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
-    st.subheader("🔄 مقارنة جرد المخزن وجرد المحل (جرد نظام فوق / جرد المخزن تحت / مناقلة)")
+    st.subheader("🔄 مقارنة جرد المخزن وجرد المحل (إجمالي كل جهة، الإجمالي معاً، سيستم وفعلي، ومناقلة)")
     st.caption("جرد المحل يُعالج كـ **تسوية**، وجرد المخزن يُعالج كـ **مناقلة**.")
 
     col_up1, col_up2 = st.columns(2)
@@ -173,17 +173,70 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             df_shop = load_inventory_csv_or_excel(shop_file)
             df_wh = load_inventory_csv_or_excel(wh_file)
 
+            # إجماليات المحل لوحده
             shop_sys_total = clean_tiny_float(df_shop["SystemQty"].sum())
             shop_act_total = clean_tiny_float(df_shop["ActualQty"].sum())
+            shop_diff_total = clean_tiny_float(shop_act_total - shop_sys_total)
+
+            # إجماليات المخزن لوحده
             wh_sys_total = clean_tiny_float(df_wh["SystemQty"].sum())
             wh_act_total = clean_tiny_float(df_wh["ActualQty"].sum())
+            wh_diff_total = clean_tiny_float(wh_act_total - wh_sys_total)
 
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("جرد نظام فوق (المحل)", f"{shop_sys_total}")
-            m2.metric("جرد المخزن تحت (النظام)", f"{wh_sys_total}")
-            m3.metric("فعلي فوق (المحل)", f"{shop_act_total}")
-            m4.metric("فعلي تحت (المخزن)", f"{wh_act_total}")
+            # إجماليات الاثنين مع بعض
+            both_sys_total = clean_tiny_float(shop_sys_total + wh_sys_total)
+            both_act_total = clean_tiny_float(shop_act_total + wh_act_total)
+            both_diff_total = clean_tiny_float(both_act_total - both_sys_total)
 
+            st.markdown("### 📌 مقارنة إجمالي السيستم والفعلي (المحل لوحده / المخزن لوحده / الاثنين معاً)")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.metric("المحل لوحده (سيستم / فعلي)", f"{shop_sys_total} / {shop_act_total}", delta=f"فرق: {shop_diff_total}")
+            with c2:
+                st.metric("المخزن لوحده (سيستم / فعلي)", f"{wh_sys_total} / {wh_act_total}", delta=f"فرق: {wh_diff_total}")
+            with c3:
+                st.metric("المحل + المخزن معاً (سيستم / فعلي)", f"{both_sys_total} / {both_act_total}", delta=f"فرق: {both_diff_total}")
+
+            summary_comparison_df = pd.DataFrame([
+                {
+                    "الجهة": "المحل لوحده (فوق - تسوية)",
+                    "عدد الأصناف": len(df_shop),
+                    "إجمالي السيستم": shop_sys_total,
+                    "إجمالي الفعلي": shop_act_total,
+                    "الفرق (فعلي - سيستم)": shop_diff_total
+                },
+                {
+                    "الجهة": "المخزن لوحده (تحت - مناقلة)",
+                    "عدد الأصناف": len(df_wh),
+                    "إجمالي السيستم": wh_sys_total,
+                    "إجمالي الفعلي": wh_act_total,
+                    "الفرق (فعلي - سيستم)": wh_diff_total
+                },
+                {
+                    "الجهة": "الإجمالي معاً (المحل + المخزن)",
+                    "عدد الأصناف": len(df_shop) + len(df_wh),
+                    "إجمالي السيستم": both_sys_total,
+                    "إجمالي الفعلي": both_act_total,
+                    "الفرق (فعلي - سيستم)": both_diff_total
+                }
+            ])
+
+            st.markdown("### 📊 جدول مقارنة الإجماليات")
+            st.dataframe(summary_comparison_df, use_container_width=True, hide_index=True)
+
+            # مقارنة السيستم والفعلي بين المخزن والمحل
+            sys_gap_wh_vs_shop = clean_tiny_float(wh_sys_total - shop_sys_total)
+            act_gap_wh_vs_shop = clean_tiny_float(wh_act_total - shop_act_total)
+
+            if shop_diff_total == 0 and wh_diff_total == 0:
+                st.success(f"السيستم والفعلي متطابقان في المحل والمخزن! (إجمالي السيستم معاً = {both_sys_total} | إجمالي الفعلي معاً = {both_act_total})")
+            else:
+                st.warning(
+                    f"مقارنة السيستم والفعلي: إجمالي السيستم معاً = **{both_sys_total}** مقابل إجمالي الفعلي معاً = **{both_act_total}** "
+                    f"(إجمالي الفروق = **{both_diff_total}** | فرق السيستم بين المخزن والمحل = **{sys_gap_wh_vs_shop}** | فرق الفعلي بين المخزن والمحل = **{act_gap_wh_vs_shop}**)"
+                )
+
+            # دمج الأصناف لحساب المناقلة والتسوية
             df_shop["MatchKey"] = df_shop.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
             df_wh["MatchKey"] = df_wh.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
 
@@ -228,18 +281,6 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
 
             merged["إجراء المناقلة / التسوية"] = merged.apply(calc_transfer, axis=1)
 
-            total_sys_diff = clean_tiny_float(wh_sys_total - shop_sys_total)
-            total_act_diff = clean_tiny_float(wh_act_total - shop_act_total)
-
-            st.markdown("### 📊 مقارنة الإجمالي")
-            if total_sys_diff == 0 and total_act_diff == 0:
-                st.success(f"الإجمالي مظبوط تماماً! (فرق النظام = {total_sys_diff} | فرق الفعلي = {total_act_diff})")
-            else:
-                st.warning(
-                    f"الإجمالي غير متطابق: فرق النظام (المخزن تحت - المحل فوق) = **{total_sys_diff}** | "
-                    f"فرق الفعلي (المخزن تحت - المحل فوق) = **{total_act_diff}**"
-                )
-
             comp_table = merged[[
                 "الباركود",
                 "اسم الصنف",
@@ -251,22 +292,28 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 "إجراء المناقلة / التسوية"
             ]]
 
+            st.markdown("### 📋 تفاصيل الأصناف والمناقلة")
             st.dataframe(comp_table, use_container_width=True, hide_index=True)
 
-            excel_bytes = convert_df_to_excel(comp_table)
+            # تصدير ملف إكسل يحتوي على مقارنة الإجماليات وتفاصيل الأصناف
+            excel_out = io.BytesIO()
+            with pd.ExcelWriter(excel_out, engine='openpyxl') as writer:
+                summary_comparison_df.to_excel(writer, index=False, sheet_name='مقارنة_الإجماليات')
+                comp_table.to_excel(writer, index=False, sheet_name='تفاصيل_المناقلة_والتسوية')
+
             st.download_button(
                 "📥 تحميل تقرير المقارنة والمناقلة (Excel)",
-                excel_bytes,
+                excel_out.getvalue(),
                 "مقارنة_المخزن_والمحل_والمناقلة.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             )
         except Exception as e:
             st.error(f"حدث خطأ أثناء المقارنة: {e}")
     else:
-        st.info("👈 ارفع ملف جرد المحل وملف جرد المخزن معاً لعرض المقارنة وحساب المناقلة.")
+        st.info("👈 ارفع ملف جرد المحل وملف جرد المخزن معاً لعرض الإجماليات والمقارنة وحساب المناقلة.")
 
 # ---------------------------------------------------------
-# 3. معادلة الجرد اليومي المدمج (بدون جدول الإجمالي المدمج)
+# 3. معادلة الجرد اليومي المدمج
 # ---------------------------------------------------------
 elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج (رمز الصنف، اسم الصنف، والكمية)")
