@@ -352,26 +352,48 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
             combined_eq["رمز المادة الرسمي"] = combined_eq.apply(get_official_code, axis=1)
             combined_eq["اسم الصنف"] = combined_eq[c_name].astype(str).str.strip()
-            combined_eq["الكمية الدفترية"] = pd.to_numeric(combined_eq[c_sys], errors="coerce").fillna(0)
-            combined_eq["الكمية الفعلية"] = pd.to_numeric(combined_eq[c_act], errors="coerce").fillna(0)
+            combined_eq["الكمية الدفترية"] = combined_eq[c_sys].apply(clean_tiny_float)
+            combined_eq["الكمية الفعلية"] = combined_eq[c_act].apply(clean_tiny_float)
 
             eq_agg = combined_eq.groupby(["رمز المادة الرسمي", "اسم الصنف"], as_index=False).agg({
                 "الكمية الدفترية": "first",
                 "الكمية الفعلية": "sum"
             })
 
-            eq_agg["الفرق"] = eq_agg["الكمية الفعلية"] - eq_agg["الكمية الدفترية"]
-            eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0)
-            eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0)
+            eq_agg["الكمية الدفترية"] = eq_agg["الكمية الدفترية"].apply(clean_tiny_float)
+            eq_agg["الكمية الفعلية"] = eq_agg["الكمية الفعلية"].apply(clean_tiny_float)
+            eq_agg["الفرق"] = (eq_agg["الكمية الفعلية"] - eq_agg["الكمية الدفترية"]).apply(clean_tiny_float)
+            eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0.0)
+            eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0.0)
+            eq_agg["الحالة"] = eq_agg["الفرق"].apply(
+                lambda x: "زيادة" if x > 0 else ("فقد (عجز)" if x < 0 else "مظبوط")
+            )
 
             st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
 
-            eq_tab1, eq_tab2, eq_tab3, eq_tab4 = st.tabs([
+            eq_tab_all, eq_tab1, eq_tab2, eq_tab3, eq_tab4 = st.tabs([
+                "📋 الجرد كله (فقد وزيادة ومظبوط)",
                 "➕ أصناف الزيادة",
                 "📉 أصناف الفقد (العجز)",
                 "📌 رمز الصنف + اسم الصنف + كمية الزيادة",
                 "📌 رمز الصنف + اسم الصنف + كمية الفقد"
             ])
+
+            with eq_tab_all:
+                st.subheader("📋 الجرد كله (فقد وزيادة ومظبوط)")
+                df_all_view = eq_agg[[
+                    "رمز المادة الرسمي",
+                    "اسم الصنف",
+                    "الكمية الدفترية",
+                    "الكمية الفعلية",
+                    "الفرق",
+                    "كمية الزيادة",
+                    "كمية الفقد (العجز)",
+                    "الحالة"
+                ]].copy()
+                st.dataframe(df_all_view, use_container_width=True, hide_index=True)
+                excel_all = convert_df_to_excel(df_all_view)
+                st.download_button("📥 تحميل الجرد كله (Excel)", excel_all, "الجرد_كله_فقد_وزيادة_ومظبوط.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
             with eq_tab1:
                 st.subheader("➕ الأصناف التي بها زيادة")
