@@ -56,14 +56,22 @@ def format_code_as_text(val):
         pass
     return val_str
 
-def clean_tiny_float(val, tol=1e-4):
+def parse_number(val, tol=1e-4):
+    if pd.isna(val):
+        return 0.0
+    s = str(val).strip().replace(",", "")
+    if s == "" or s.lower() in ["nan", "none", "null", "-"]:
+        return 0.0
     try:
-        num = float(val)
+        num = float(s)
         if pd.isna(num):
             return 0.0
         return 0.0 if abs(num) < tol else round(num, 3)
     except Exception:
         return 0.0
+
+def clean_tiny_float(val, tol=1e-4):
+    return parse_number(val, tol=tol)
 
 def fmt_num(val):
     v = clean_tiny_float(val)
@@ -78,11 +86,11 @@ def load_inventory_csv_or_excel(uploaded_file):
         df = pd.read_excel(uploaded_file, dtype=str)
     df.columns = [str(c).strip() for c in df.columns]
 
-    code_col = next((c for c in df.columns if c.lower() in ["code", "كود", "رمز"]), None)
+    code_col = next((c for c in df.columns if c.lower() in ["code", "كود", "رمز", "رمز المادة"]), None)
     barcode_col = next((c for c in df.columns if c.lower() in ["barcode", "باركود"]), None)
-    detail_col = next((c for c in df.columns if c.lower() in ["detail", "صنف", "اسم الصنف", "اسم", "مادة"]), None)
-    sys_col = next((c for c in df.columns if c.lower() in ["systemqty", "كمية نظام", "الكمية الحالية", "دفترية"]), None)
-    act_col = next((c for c in df.columns if c.lower() in ["actualqty", "الكمية الفعلية", "فعلي"]), None)
+    detail_col = next((c for c in df.columns if c.lower() in ["detail", "صنف", "اسم الصنف", "اسم", "مادة", "اسم المادة"]), None)
+    sys_col = next((c for c in df.columns if any(k in c.lower() for k in ["systemqty", "كمية نظام", "الكمية الحالية", "دفترية", "نظام"])), None)
+    act_col = next((c for c in df.columns if any(k in c.lower() for k in ["actualqty", "الكمية الفعلية", "فعلي"])), None)
 
     if detail_col is None:
         detail_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
@@ -95,8 +103,8 @@ def load_inventory_csv_or_excel(uploaded_file):
     out["Code"] = df[code_col].apply(format_code_as_text) if code_col else ""
     out["Barcode"] = df[barcode_col].apply(format_code_as_text) if barcode_col else ""
     out["Detail"] = df[detail_col].astype(str).str.strip()
-    out["SystemQty"] = df[sys_col].apply(clean_tiny_float)
-    out["ActualQty"] = df[act_col].apply(clean_tiny_float)
+    out["SystemQty"] = df[sys_col].apply(parse_number)
+    out["ActualQty"] = df[act_col].apply(parse_number)
     out = out[out["Detail"] != ""].copy()
     return out
 
@@ -295,13 +303,15 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج (رمز الصنف، اسم الصنف، والكمية)")
     master_file = st.file_uploader("📁 1. ارفع الملف الأساسي (رمز المادة.xlsx):", type=["xlsx", "xls", "csv"])
     eq_files = st.file_uploader(
-        "📁 2. ارفع ملفات الجرد اليومي دفعة واحدة:",
+        "📁 2. ارفع ملفات الجرد اليومي دفعة واحدة (بدون ملف رمز المادة):",
         type=["xlsx", "xls", "csv"],
         accept_multiple_files=True
     )
 
     master_name_to_code = {}
+    master_filename = ""
     if master_file is not None:
+        master_filename = master_file.name.strip().lower()
         try:
             df_m = pd.read_csv(master_file, encoding="utf-8-sig") if master_file.name.lower().endswith(".csv") else pd.read_excel(master_file)
             for val in df_m.iloc[:, 0].dropna():
@@ -317,46 +327,39 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
     if eq_files and master_file:
         try:
+            filtered_eq_files = [
+                ef for ef in eq_files
+                if ef.name.strip().lower() != master_filename and "رمز" not in ef.name.strip().lower()
+            ]
+            skipped_count = len(eq_files) - len(filtered_eq_files)
+            if skipped_count > 0:
+                st.warning(f"تم استبعاد {skipped_count} ملف يبدو أنه ملف رموز المواد حتى لا يفسد حساب الكميات.")
+
+            if not filtered_eq_files:
+                st.error("لم يتبقَّ أي ملفات جرد يومي بعد استبعاد ملف الرموز. ارفع ملفات الجرد اليومي فقط.")
+                st.stop()
+
             eq_dfs = []
-            for ef in eq_files:
-                if ef.name.lower().endswith(".csv"):
-                    df_t = pd.read_csv(ef, encoding="utf-8-sig", dtype=str)
-                else:
-                    df_t = pd.read_excel(ef, dtype=str)
+            for ef in filtered_eq_files:
+                df_t = load_inventory_csv_or_excel(ef)
                 eq_dfs.append(df_t)
 
             combined_eq = pd.concat(eq_dfs, ignore_index=True)
 
-            c_code = "Code" if "Code" in combined_eq.columns else combined_eq.columns[0]
-            c_name = "Detail" if "Detail" in combined_eq.columns else combined_eq.columns[2]
-            c_sys = "SystemQty" if "SystemQty" in combined_eq.columns else combined_eq.columns[3]
-            c_act = "ActualQty" if "ActualQty" in combined_eq.columns else combined_eq.columns[4]
-
-            for col in combined_eq.columns:
-                cs = str(col).lower()
-                if any(k in cs for k in ["code", "كود"]):
-                    c_code = col
-                if any(k in cs for k in ["detail", "name", "صنف", "مادة"]):
-                    c_name = col
-                if any(k in cs for k in ["systemqty", "دفترية", "نظام"]):
-                    c_sys = col
-                if any(k in cs for k in ["actualqty", "فعلي"]):
-                    c_act = col
-
             def get_official_code(row):
-                item_name = str(row[c_name]).strip().lower()
+                item_name = str(row["Detail"]).strip().lower()
                 for m_name, m_code in master_name_to_code.items():
                     if m_name in item_name or item_name in m_name:
                         return m_code
-                return format_code_as_text(row[c_code])
+                return format_code_as_text(row["Code"]) if row["Code"] else format_code_as_text(row["Barcode"])
 
             combined_eq["رمز المادة الرسمي"] = combined_eq.apply(get_official_code, axis=1)
-            combined_eq["اسم الصنف"] = combined_eq[c_name].astype(str).str.strip()
-            combined_eq["الكمية الدفترية"] = combined_eq[c_sys].apply(clean_tiny_float)
-            combined_eq["الكمية الفعلية"] = combined_eq[c_act].apply(clean_tiny_float)
+            combined_eq["اسم الصنف"] = combined_eq["Detail"].astype(str).str.strip()
+            combined_eq["الكمية الدفترية"] = combined_eq["SystemQty"].apply(parse_number)
+            combined_eq["الكمية الفعلية"] = combined_eq["ActualQty"].apply(parse_number)
 
             eq_agg = combined_eq.groupby(["رمز المادة الرسمي", "اسم الصنف"], as_index=False).agg({
-                "الكمية الدفترية": "first",
+                "الكمية الدفترية": "sum",
                 "الكمية الفعلية": "sum"
             })
 
@@ -369,7 +372,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                 lambda x: "زيادة" if x > 0 else ("فقد (عجز)" if x < 0 else "مظبوط")
             )
 
-            st.success(f"تم دمج وتحليل عدد {len(eq_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
+            st.success(f"تم دمج وتحليل عدد {len(filtered_eq_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
 
             eq_tab_all, eq_tab1, eq_tab2, eq_tab3, eq_tab4 = st.tabs([
                 "📋 الجرد كله (فقد وزيادة ومظبوط)",
