@@ -122,6 +122,14 @@ def describe_diff(diff_val):
         return f"نقص {fmt_num(abs(d))}"
     return "مظبوط (0)"
 
+def short_loss_gain_label(diff_val):
+    d = clean_tiny_float(diff_val)
+    if d < 0:
+        return f"فقد {fmt_num(abs(d))}"
+    if d > 0:
+        return f"زيادة {fmt_num(d)}"
+    return "مظبوط 0"
+
 # ---------------------------------------------------------
 # 1. قسم جرد الأصناف والكميات
 # ---------------------------------------------------------
@@ -178,7 +186,7 @@ if main_mode == "🛒 جرد الأصناف والكميات":
         st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
 # ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (الخلاصة المباشرة)
+# 2. مقارنة المخزن والمحل (الخلاصة المباشرة + خانة فقد كذا وزيادة كذا)
 # ---------------------------------------------------------
 elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
     st.subheader("🔄 مقارنة جرد المخزن والمحل")
@@ -248,8 +256,11 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             merged["s_bot"] = merged["s_bot"].fillna(0.0).apply(clean_tiny_float)
             merged["a_bot"] = merged["a_bot"].fillna(0.0).apply(clean_tiny_float)
 
-            st.markdown("### 📋 وضع كل صنف لوحده")
+            # خانة ملخص الأصناف (اسم الصنف - فقد كذا / زيادة كذا)
+            st.markdown("### 📝 ملخص الأصناف (فقد / زيادة)")
+            quick_lines = []
             export_rows = []
+            item_cards_html = []
 
             for _, r in merged.iterrows():
                 name = r["اسم الصنف"]
@@ -262,16 +273,20 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 tot_a = clean_tiny_float(a_t + a_b)
                 tot_d = clean_tiny_float(tot_a - tot_s)
 
-                st.markdown(f"""
+                quick_label = short_loss_gain_label(tot_d)
+                quick_lines.append(f"<p style='margin: 5px 0;'><b>{name}:</b> {quick_label}</p>")
+
+                item_cards_html.append(f"""
                 <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
                     <h4 style="margin: 0 0 6px 0; color: #38bdf8;">{name}</h4>
                     <p style="margin: 2px 0;"><b>إجمالي الصنف (فوق + تحت):</b> سيستم <b>{fmt_num(tot_s)}</b> مقابل فعلي <b>{fmt_num(tot_a)}</b> ← <b>{describe_diff(tot_d)}</b></p>
                     <p style="margin: 2px 0; color: #cbd5e1; font-size: 14px;">فوق (المحل): {fmt_num(s_t)} ← {fmt_num(a_t)} ({describe_diff(d_t)}) | تحت (المخزن): {fmt_num(s_b)} ← {fmt_num(a_b)} ({describe_diff(d_b)})</p>
                 </div>
-                """, unsafe_allow_html=True)
+                """)
 
                 export_rows.append({
                     "اسم الصنف": name,
+                    "الخلاصة": quick_label,
                     "إجمالي السيستم": tot_s,
                     "إجمالي الفعلي": tot_a,
                     "إجمالي الفرق": tot_d,
@@ -282,6 +297,16 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                     "تحت فعلي": a_b,
                     "فرق تحت": d_b
                 })
+
+            st.markdown(f"""
+            <div style="background: #151f32; padding: 14px; border-radius: 12px; border: 1px solid #29364b; margin-bottom: 16px;">
+                {''.join(quick_lines)}
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.markdown("### 📋 وضع كل صنف لوحده")
+            for card_html in item_cards_html:
+                st.markdown(card_html, unsafe_allow_html=True)
 
             if export_rows:
                 excel_bytes = convert_df_to_excel(pd.DataFrame(export_rows))
