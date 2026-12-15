@@ -108,6 +108,12 @@ def load_inventory_csv_or_excel(uploaded_file):
     out = out[out["Detail"] != ""].copy()
     return out
 
+def load_multiple_inventory_files(uploaded_files):
+    dfs = [load_inventory_csv_or_excel(f) for f in uploaded_files]
+    if not dfs:
+        return pd.DataFrame(columns=["Code", "Barcode", "Detail", "SystemQty", "ActualQty"])
+    return pd.concat(dfs, ignore_index=True)
+
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -135,12 +141,16 @@ def short_loss_gain_label(diff_val):
 # ---------------------------------------------------------
 if main_mode == "🛒 جرد الأصناف والكميات":
     st.subheader("🛒 جرد أصناف المخزن أو المحل (عرض كميات النظام وإدخال الكمية الفعلية)")
-    qty_file = st.file_uploader("📁 ارفع ملف الجرد (CSV أو Excel):", type=["csv", "xlsx", "xls"])
+    qty_files = st.file_uploader(
+        "📁 ارفع ملفات الجرد (CSV أو Excel - يقبل ملف أو أكثر):",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True
+    )
 
-    if qty_file is not None:
+    if qty_files:
         try:
-            df_qty = load_inventory_csv_or_excel(qty_file)
-            st.success(f"تم قراءة الملف بنجاح! عدد الأصناف: {len(df_qty)}")
+            df_qty = load_multiple_inventory_files(qty_files)
+            st.success(f"تم قراءة {len(qty_files)} ملف بنجاح! إجمالي السجلات: {len(df_qty)}")
             st.markdown("---")
             inventory_data = []
 
@@ -186,22 +196,34 @@ if main_mode == "🛒 جرد الأصناف والكميات":
         st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
 # ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (الخلاصة المباشرة + خانة فقد كذا وزيادة كذا)
+# 2. مقارنة المخزن والمحل (يقبل ملفات كتير في كل خانة)
 # ---------------------------------------------------------
 elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
     st.subheader("🔄 مقارنة جرد المخزن والمحل")
-    st.caption("ملخص الفروقات في المخزن (تحت) والمحل (فوق) والإجمالي معاً، ووضع كل صنف لوحده.")
+    st.caption("يقبل رفع ملف واحد أو عدة ملفات معاً لكل من المحل (فوق) والمخزن (تحت).")
 
     col_up1, col_up2 = st.columns(2)
     with col_up1:
-        shop_file = st.file_uploader("🏪 ارفع ملف جرد المحل (فوق):", type=["csv", "xlsx", "xls"], key="shop_comp")
+        shop_files = st.file_uploader(
+            "🏪 ارفع ملفات جرد المحل (فوق - يقبل ملفات كتير):",
+            type=["csv", "xlsx", "xls"],
+            accept_multiple_files=True,
+            key="shop_comp"
+        )
     with col_up2:
-        wh_file = st.file_uploader("🏭 ارفع ملف جرد المخزن (تحت):", type=["csv", "xlsx", "xls"], key="wh_comp")
+        wh_files = st.file_uploader(
+            "🏭 ارفع ملفات جرد المخزن (تحت - يقبل ملفات كتير):",
+            type=["csv", "xlsx", "xls"],
+            accept_multiple_files=True,
+            key="wh_comp"
+        )
 
-    if shop_file is not None and wh_file is not None:
+    if shop_files and wh_files:
         try:
-            df_shop = load_inventory_csv_or_excel(shop_file)
-            df_wh = load_inventory_csv_or_excel(wh_file)
+            df_shop = load_multiple_inventory_files(shop_files)
+            df_wh = load_multiple_inventory_files(wh_files)
+
+            st.info(f"تم دمج {len(shop_files)} ملف للمحل (فوق) و {len(wh_files)} ملف للمخزن (تحت).")
 
             shop_sys = clean_tiny_float(df_shop["SystemQty"].sum())
             shop_act = clean_tiny_float(df_shop["ActualQty"].sum())
@@ -256,7 +278,6 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             merged["s_bot"] = merged["s_bot"].fillna(0.0).apply(clean_tiny_float)
             merged["a_bot"] = merged["a_bot"].fillna(0.0).apply(clean_tiny_float)
 
-            # خانة ملخص الأصناف (اسم الصنف - فقد كذا / زيادة كذا)
             st.markdown("### 📝 ملخص الأصناف (فقد / زيادة)")
             quick_lines = []
             export_rows = []
@@ -319,7 +340,7 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
         except Exception as e:
             st.error(f"حدث خطأ أثناء المقارنة: {e}")
     else:
-        st.info("👈 ارفع ملف جرد المحل وملف جرد المخزن معاً لعرض الفروقات ووضع كل صنف.")
+        st.info("👈 ارفع ملفات جرد المحل وملفات جرد المخزن معاً لعرض الفروقات ووضع كل صنف.")
 
 # ---------------------------------------------------------
 # 3. معادلة الجرد اليومي المدمج
