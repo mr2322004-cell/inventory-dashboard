@@ -108,11 +108,32 @@ def load_inventory_csv_or_excel(uploaded_file):
     out = out[out["Detail"] != ""].copy()
     return out
 
-def load_multiple_inventory_files(uploaded_files):
+def consolidate_inventory_df(df):
+    """دمج الأصناف المكررة: السيستم أول قراءة (first) والفعلي مجموع القراءات (sum)."""
+    if df.empty:
+        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty"])
+    work = df.copy()
+    work["MatchKey"] = work.apply(
+        lambda r: r["Code"] if r["Code"] else (r["Barcode"] if r["Barcode"] else r["Detail"]),
+        axis=1
+    )
+    agg = work.groupby("MatchKey", as_index=False).agg({
+        "Code": "first",
+        "Barcode": "first",
+        "Detail": "first",
+        "SystemQty": "first",
+        "ActualQty": "sum"
+    })
+    agg["SystemQty"] = agg["SystemQty"].apply(clean_tiny_float)
+    agg["ActualQty"] = agg["ActualQty"].apply(clean_tiny_float)
+    return agg
+
+def load_multiple_inventory_files(uploaded_files, consolidate=True):
     dfs = [load_inventory_csv_or_excel(f) for f in uploaded_files]
     if not dfs:
-        return pd.DataFrame(columns=["Code", "Barcode", "Detail", "SystemQty", "ActualQty"])
-    return pd.concat(dfs, ignore_index=True)
+        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty"])
+    combined = pd.concat(dfs, ignore_index=True)
+    return consolidate_inventory_df(combined) if consolidate else combined
 
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
@@ -149,8 +170,8 @@ if main_mode == "🛒 جرد الأصناف والكميات":
 
     if qty_files:
         try:
-            df_qty = load_multiple_inventory_files(qty_files)
-            st.success(f"تم قراءة {len(qty_files)} ملف بنجاح! إجمالي السجلات: {len(df_qty)}")
+            df_qty = load_multiple_inventory_files(qty_files, consolidate=True)
+            st.success(f"تم قراءة {len(qty_files)} ملف بنجاح! عدد الأصناف بعد التجميع: {len(df_qty)}")
             st.markdown("---")
             inventory_data = []
 
@@ -168,7 +189,7 @@ if main_mode == "🛒 جرد الأصناف والكميات":
 
                     col_sys, col_act = st.columns([1, 1])
                     with col_sys:
-                        st.metric("كمية النظام", f"{system_qty}")
+                        st.metric("كمية النظام", f"{fmt_num(system_qty)}")
                     with col_act:
                         actual_qty = st.number_input("الكمية الفعلية", min_value=0.0, step=1.0, value=float(row["ActualQty"]), key=f"act_{i}")
 
@@ -196,11 +217,11 @@ if main_mode == "🛒 جرد الأصناف والكميات":
         st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
 # ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (يقبل ملفات كتير في كل خانة)
+# 2. مقارنة المخزن والمحل (يقبل ملفات كتير + سيستم first وفعلي sum)
 # ---------------------------------------------------------
 elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
     st.subheader("🔄 مقارنة جرد المخزن والمحل")
-    st.caption("يقبل رفع ملف واحد أو عدة ملفات معاً لكل من المحل (فوق) والمخزن (تحت).")
+    st.caption("يقبل رفع ملف واحد أو عدة ملفات معاً لكل من المحل (فوق) والمخزن (تحت) مع حساب السيستم أول قراءة والفعلي مجموع القراءات.")
 
     col_up1, col_up2 = st.columns(2)
     with col_up1:
@@ -220,8 +241,8 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
 
     if shop_files and wh_files:
         try:
-            df_shop = load_multiple_inventory_files(shop_files)
-            df_wh = load_multiple_inventory_files(wh_files)
+            df_shop = load_multiple_inventory_files(shop_files, consolidate=True)
+            df_wh = load_multiple_inventory_files(wh_files, consolidate=True)
 
             st.info(f"تم دمج {len(shop_files)} ملف للمحل (فوق) و {len(wh_files)} ملف للمخزن (تحت).")
 
@@ -254,22 +275,8 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
             </div>
             """, unsafe_allow_html=True)
 
-            df_shop["MatchKey"] = df_shop.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
-            df_wh["MatchKey"] = df_wh.apply(lambda r: r["Barcode"] if r["Barcode"] else r["Detail"], axis=1)
-
-            shop_grp = df_shop.groupby("MatchKey", as_index=False).agg({
-                "Barcode": "first",
-                "Detail": "first",
-                "SystemQty": "sum",
-                "ActualQty": "sum"
-            }).rename(columns={"SystemQty": "s_top", "ActualQty": "a_top"})
-
-            wh_grp = df_wh.groupby("MatchKey", as_index=False).agg({
-                "Barcode": "first",
-                "Detail": "first",
-                "SystemQty": "sum",
-                "ActualQty": "sum"
-            }).rename(columns={"SystemQty": "s_bot", "ActualQty": "a_bot"})
+            shop_grp = df_shop.rename(columns={"SystemQty": "s_top", "ActualQty": "a_top"})
+            wh_grp = df_wh.rename(columns={"SystemQty": "s_bot", "ActualQty": "a_bot"})
 
             merged = pd.merge(shop_grp, wh_grp, on="MatchKey", how="outer", suffixes=("_shop", "_wh"))
             merged["اسم الصنف"] = merged["Detail_shop"].fillna(merged["Detail_wh"]).fillna("")
@@ -385,12 +392,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                 st.error("لم يتبقَّ أي ملفات جرد يومي بعد استبعاد ملف الرموز. ارفع ملفات الجرد اليومي فقط.")
                 st.stop()
 
-            eq_dfs = []
-            for ef in filtered_eq_files:
-                df_t = load_inventory_csv_or_excel(ef)
-                eq_dfs.append(df_t)
-
-            combined_eq = pd.concat(eq_dfs, ignore_index=True)
+            combined_eq = load_multiple_inventory_files(filtered_eq_files, consolidate=False)
 
             def get_official_code(row):
                 item_name = str(row["Detail"]).strip().lower()
@@ -404,8 +406,9 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
             combined_eq["الكمية الدفترية"] = combined_eq["SystemQty"].apply(parse_number)
             combined_eq["الكمية الفعلية"] = combined_eq["ActualQty"].apply(parse_number)
 
+            # السيستم أول قراءة (first) والفعلي مجموع القراءات (sum)
             eq_agg = combined_eq.groupby(["رمز المادة الرسمي", "اسم الصنف"], as_index=False).agg({
-                "الكمية الدفترية": "sum",
+                "الكمية الدفترية": "first",
                 "الكمية الفعلية": "sum"
             })
 
