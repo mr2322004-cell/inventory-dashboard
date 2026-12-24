@@ -91,6 +91,7 @@ def load_inventory_csv_or_excel(uploaded_file):
     detail_col = next((c for c in df.columns if c.lower() in ["detail", "صنف", "اسم الصنف", "اسم", "مادة", "اسم المادة"]), None)
     sys_col = next((c for c in df.columns if any(k in c.lower() for k in ["systemqty", "كمية نظام", "الكمية الحالية", "دفترية", "نظام"])), None)
     act_col = next((c for c in df.columns if any(k in c.lower() for k in ["actualqty", "الكمية الفعلية", "فعلي"])), None)
+    date_col = next((c for c in df.columns if c.lower() in ["date", "التاريخ", "تاريخ"]), None)
 
     if detail_col is None:
         detail_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
@@ -105,12 +106,13 @@ def load_inventory_csv_or_excel(uploaded_file):
     out["Detail"] = df[detail_col].astype(str).str.strip()
     out["SystemQty"] = df[sys_col].apply(parse_number)
     out["ActualQty"] = df[act_col].apply(parse_number)
+    out["DateParsed"] = pd.to_datetime(df[date_col], errors="coerce") if date_col else pd.NaT
     out["SourceFile"] = uploaded_file.name
     out = out[out["Detail"] != ""].copy()
     return out
 
-def consolidate_inventory_df(df):
-    """دمج الأصناف المكررة: السيستم أول قراءة (first) والفعلي مجموع القراءات (sum)."""
+def consolidate_inventory_df(df, sys_mode="last"):
+    """دمج الأصناف المكررة: السيستم first/last بعد الترتيب الزمني، والفعلي مجموع القراءات (sum)."""
     if df.empty:
         return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "Count", "Sources"])
     work = df.copy()
@@ -118,11 +120,13 @@ def consolidate_inventory_df(df):
         lambda r: r["Code"] if r["Code"] else (r["Barcode"] if r["Barcode"] else r["Detail"]),
         axis=1
     )
+    work = work.sort_values(by=["DateParsed", "SourceFile"], na_position="first")
+    sys_agg = "last" if sys_mode == "last" else "first"
     agg = work.groupby("MatchKey", as_index=False).agg({
         "Code": "first",
         "Barcode": "first",
         "Detail": "first",
-        "SystemQty": "first",
+        "SystemQty": sys_agg,
         "ActualQty": "sum",
         "SourceFile": ["count", lambda s: " | ".join(sorted(set(s)))]
     })
@@ -131,12 +135,12 @@ def consolidate_inventory_df(df):
     agg["ActualQty"] = agg["ActualQty"].apply(clean_tiny_float)
     return agg
 
-def load_multiple_inventory_files(uploaded_files, consolidate=True):
+def load_multiple_inventory_files(uploaded_files, consolidate=True, sys_mode="last"):
     dfs = [load_inventory_csv_or_excel(f) for f in uploaded_files]
     if not dfs:
         return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "SourceFile"])
     combined = pd.concat(dfs, ignore_index=True)
-    return consolidate_inventory_df(combined) if consolidate else combined
+    return consolidate_inventory_df(combined, sys_mode=sys_mode) if consolidate else combined
 
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
@@ -181,7 +185,7 @@ if main_mode == "🛒 جرد الأصناف والكميات":
 
     if qty_files:
         try:
-            df_qty = load_multiple_inventory_files(qty_files, consolidate=True)
+            df_qty = load_multiple_inventory_files(qty_files, consolidate=True, sys_mode="last")
             st.success(f"تم قراءة {len(qty_files)} ملف بنجاح! عدد الأصناف بعد التجميع: {len(df_qty)}")
             st.markdown("---")
             inventory_data = []
@@ -204,13 +208,15 @@ if main_mode == "🛒 جرد الأصناف والكميات":
                     with col_act:
                         actual_qty = st.number_input("الكمية الفعلية", min_value=0.0, step=1.0, value=float(row["ActualQty"]), key=f"act_{i}")
 
+                cnt = int(row.get("Count", 1))
                 inventory_data.append({
                     "م": len(inventory_data) + 1,
                     "كود الصنف": item_code,
                     "اسم الصنف": item_name,
                     "كمية النظام": system_qty,
                     "الكمية الفعلية": actual_qty,
-                    "عدد مرات الظهور": int(row.get("Count", 1)),
+                    "عدد مرات الظهور": cnt,
+                    "ملاحظة": "تكرار نفس اليوم / أكثر من قراءة" if cnt > 1 else "",
                     "الملفات": row.get("Sources", "")
                 })
                 st.markdown("---")
@@ -230,11 +236,19 @@ if main_mode == "🛒 جرد الأصناف والكميات":
         st.info("👈 يرجى رفع ملف الجرد أعلاه لعرض الأصناف مباشرة.")
 
 # ---------------------------------------------------------
-# 2. مقارنة المخزن والمحل (يقبل ملفات كتير + سيستم first وفعلي sum)
+# 2. مقارنة المخزن والمحل
 # ---------------------------------------------------------
 elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)":
     st.subheader("🔄 مقارنة جرد المخزن والمحل")
-    st.caption("يقبل رفع ملف واحد أو عدة ملفات معاً لكل من المحل (فوق) والمخزن (تحت) مع حساب السيستم أول قراءة والفعلي مجموع القراءات.")
+    st.caption("يقبل رفع ملف واحد أو عدة ملفات معاً لكل من المحل (فوق) والمخزن (تحت) مع حساب الفرق بعد التجميع.")
+
+    sys_mode_comp = st.radio(
+        "طريقة أخذ رصيد النظام عند التكرار:",
+        options=["last", "first"],
+        format_func=lambda x: "أحدث قراءة (last)" if x == "last" else "أول قراءة (first)",
+        horizontal=True,
+        key="sys_mode_comp"
+    )
 
     col_up1, col_up2 = st.columns(2)
     with col_up1:
@@ -254,8 +268,8 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
 
     if shop_files and wh_files:
         try:
-            df_shop = load_multiple_inventory_files(shop_files, consolidate=True)
-            df_wh = load_multiple_inventory_files(wh_files, consolidate=True)
+            df_shop = load_multiple_inventory_files(shop_files, consolidate=True, sys_mode=sys_mode_comp)
+            df_wh = load_multiple_inventory_files(wh_files, consolidate=True, sys_mode=sys_mode_comp)
 
             st.info(f"تم دمج {len(shop_files)} ملف للمحل (فوق) و {len(wh_files)} ملف للمخزن (تحت).")
 
@@ -279,14 +293,6 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 st.metric("فوق (المحل) - سيستم / فعلي", f"{fmt_num(shop_sys)} / {fmt_num(shop_act)}", delta=describe_diff(shop_diff))
             with m3:
                 st.metric("الاثنين مع بعض - سيستم / فعلي", f"{fmt_num(both_sys)} / {fmt_num(both_act)}", delta=describe_diff(both_diff))
-
-            st.markdown(f"""
-            <div style="background: #151f32; padding: 14px; border-radius: 12px; border: 1px solid #29364b; margin: 12px 0;">
-                <p style="margin: 4px 0;">🏭 <b>تحت (المخزن):</b> السيستم <b>{fmt_num(wh_sys)}</b> والفعلي <b>{fmt_num(wh_act)}</b> ← <b>{describe_diff(wh_diff)}</b></p>
-                <p style="margin: 4px 0;">🏪 <b>فوق (المحل):</b> السيستم <b>{fmt_num(shop_sys)}</b> والفعلي <b>{fmt_num(shop_act)}</b> ← <b>{describe_diff(shop_diff)}</b></p>
-                <p style="margin: 4px 0;">📦 <b>الإجمالي مع بعض:</b> السيستم <b>{fmt_num(both_sys)}</b> والفعلي <b>{fmt_num(both_act)}</b> ← <b>{describe_diff(both_diff)}</b></p>
-            </div>
-            """, unsafe_allow_html=True)
 
             shop_grp = df_shop.rename(columns={"SystemQty": "s_top", "ActualQty": "a_top", "Count": "c_top", "Sources": "src_top"})
             wh_grp = df_wh.rename(columns={"SystemQty": "s_bot", "ActualQty": "a_bot", "Count": "c_bot", "Sources": "src_bot"})
@@ -318,7 +324,9 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 tot_d = clean_tiny_float(tot_a - tot_s)
 
                 quick_label = short_loss_gain_label(tot_d)
-                quick_lines.append(f"<p style='margin: 5px 0;'><b>{name}:</b> {quick_label} <span style='color:#94a3b8;font-size:12px;'>(ظهور: فوق {c_t} / تحت {c_b})</span></p>")
+                note = "تكرار نفس اليوم / أكثر من قراءة" if (c_t > 1 or c_b > 1) else ""
+                note_html = f" <span style='color:#f59e0b;font-size:12px;'>({note})</span>" if note else ""
+                quick_lines.append(f"<p style='margin: 5px 0;'><b>{name}:</b> {quick_label}{note_html}</p>")
 
                 item_cards_html.append(f"""
                 <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
@@ -331,6 +339,7 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 export_rows.append({
                     "اسم الصنف": name,
                     "الخلاصة": quick_label,
+                    "ملاحظة": note,
                     "إجمالي السيستم": tot_s,
                     "إجمالي الفعلي": tot_a,
                     "إجمالي الفرق": tot_d,
@@ -379,6 +388,14 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
         accept_multiple_files=True
     )
 
+    sys_mode_eq = st.radio(
+        "طريقة أخذ رصيد النظام عند التكرار:",
+        options=["last", "first"],
+        format_func=lambda x: "أحدث قراءة (last)" if x == "last" else "أول قراءة (first)",
+        horizontal=True,
+        key="sys_mode_eq"
+    )
+
     master_name_to_code = {}
     master_filename = ""
     if master_file is not None:
@@ -422,6 +439,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                 st.stop()
 
             combined_eq = load_multiple_inventory_files(active_files, consolidate=False)
+            combined_eq = combined_eq.sort_values(by=["DateParsed", "SourceFile"], na_position="first")
 
             def get_official_code(row):
                 item_name = str(row["Detail"]).strip().lower()
@@ -435,10 +453,10 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
             combined_eq["الكمية الدفترية"] = combined_eq["SystemQty"].apply(parse_number)
             combined_eq["الكمية الفعلية"] = combined_eq["ActualQty"].apply(parse_number)
 
-            # التجميع بالرمز الرسمي فقط: السيستم أول قراءة (first) والفعلي مجموع القراءات (sum)
+            sys_agg = "last" if sys_mode_eq == "last" else "first"
             eq_agg = combined_eq.groupby("رمز المادة الرسمي", as_index=False).agg({
                 "اسم الصنف": "first",
-                "الكمية الدفترية": "first",
+                "الكمية الدفترية": sys_agg,
                 "الكمية الفعلية": "sum",
                 "SourceFile": ["count", lambda s: " | ".join(sorted(set(s)))]
             })
@@ -453,11 +471,15 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
             eq_agg["الكمية الدفترية"] = eq_agg["الكمية الدفترية"].apply(clean_tiny_float)
             eq_agg["الكمية الفعلية"] = eq_agg["الكمية الفعلية"].apply(clean_tiny_float)
+            # حساب الفرق دائماً بعد التجميع (عدم جمع عمود Difference من الملفات)
             eq_agg["الفرق"] = (eq_agg["الكمية الفعلية"] - eq_agg["الكمية الدفترية"]).apply(clean_tiny_float)
             eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0.0)
             eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0.0)
             eq_agg["الحالة"] = eq_agg["الفرق"].apply(
                 lambda x: "زيادة" if x > 0 else ("فقد (عجز)" if x < 0 else "مظبوط")
+            )
+            eq_agg["ملاحظة"] = eq_agg["عدد مرات الظهور"].apply(
+                lambda c: "تكرار نفس اليوم / أكثر من قراءة" if int(c) > 1 else ""
             )
 
             st.success(f"تم دمج وتحليل عدد {len(active_files)} ملفات بنجاح واستخراج رموز المواد الرسمية!")
@@ -483,6 +505,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                     "كمية الفقد (العجز)",
                     "الحالة",
                     "عدد مرات الظهور",
+                    "ملاحظة",
                     "الملفات"
                 ]].copy()
                 st.dataframe(df_all_view, use_container_width=True, hide_index=True)
@@ -492,7 +515,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                     "الزيادة": eq_agg[eq_agg["كمية الزيادة"] > 0].copy(),
                     "الفقد": eq_agg[eq_agg["كمية الفقد (العجز)"] > 0].copy(),
                     "المظبوط": eq_agg[eq_agg["الفرق"] == 0].copy(),
-                    "التفاصيل_الخام": combined_eq[["رمز المادة الرسمي", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية", "SourceFile"]].copy(),
+                    "التفاصيل_الخام": combined_eq[["رمز المادة الرسمي", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية", "DateParsed", "SourceFile"]].copy(),
                 }
                 excel_multi = convert_multi_sheets_to_excel(multi_sheets)
                 st.download_button(
@@ -520,7 +543,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
             with eq_tab3:
                 st.subheader("📌 رمز الصنف + اسم الصنف + كمية الزيادة")
-                df_code_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الزيادة", "عدد مرات الظهور"]].copy()
+                df_code_surplus = eq_agg[eq_agg["كمية الزيادة"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الزيادة", "عدد مرات الظهور", "ملاحظة"]].copy()
                 st.dataframe(df_code_surplus, use_container_width=True, hide_index=True)
                 if not df_code_surplus.empty:
                     excel_data = convert_df_to_excel(df_code_surplus)
@@ -528,7 +551,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
             with eq_tab4:
                 st.subheader("📌 رمز الصنف + اسم الصنف + كمية الفقد (العجز)")
-                df_code_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الفقد (العجز)", "عدد مرات الظهور"]].copy()
+                df_code_short = eq_agg[eq_agg["كمية الفقد (العجز)"] > 0][["رمز المادة الرسمي", "اسم الصنف", "كمية الفقد (العجز)", "عدد مرات الظهور", "ملاحظة"]].copy()
                 st.dataframe(df_code_short, use_container_width=True, hide_index=True)
                 if not df_code_short.empty:
                     excel_data = convert_df_to_excel(df_code_short)
@@ -537,13 +560,13 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
             with eq_tab_audit:
                 st.subheader("🔍 كشف التكرار والملفات (قبل وبعد التجميع)")
                 dup_codes = eq_agg[eq_agg["عدد مرات الظهور"] > 1][
-                    ["رمز المادة الرسمي", "اسم الصنف", "عدد مرات الظهور", "الكمية الدفترية", "الكمية الفعلية", "الفرق", "الملفات"]
+                    ["رمز المادة الرسمي", "اسم الصنف", "عدد مرات الظهور", "الكمية الدفترية", "الكمية الفعلية", "الفرق", "ملاحظة", "الملفات"]
                 ].sort_values(by="عدد مرات الظهور", ascending=False)
                 st.markdown("**الأصناف المكررة في أكتر من ملف/سطر:**")
                 st.dataframe(dup_codes, use_container_width=True, hide_index=True)
 
                 st.markdown("**تفاصيل كل قراءة خام (لمراجعة الفعلي في كل ملف على حدة):**")
-                raw_view = combined_eq[["رمز المادة الرسمي", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية", "SourceFile"]]
+                raw_view = combined_eq[["رمز المادة الرسمي", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية", "DateParsed", "SourceFile"]]
                 st.dataframe(raw_view, use_container_width=True, hide_index=True)
 
         except Exception as e:
