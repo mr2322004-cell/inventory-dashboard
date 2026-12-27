@@ -321,10 +321,11 @@ if main_mode == "🛒 جرد الأصناف والكميات":
                 item_name = row["Detail"]
                 item_code = row["Code"] if row["Code"] else (row["Barcode"] if row["Barcode"] else f"PRD-{i+1}")
                 system_qty = row["SystemQty"]
+                match_key = row["MatchKey"]
 
                 with st.container():
                     st.markdown(f"""
-                    <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
+                    <div class="product-card">
                         <h4 style="margin: 0; color: #38bdf8;">📦 الكود: {item_code} | {item_name}</h4>
                     </div>
                     """, unsafe_allow_html=True)
@@ -333,7 +334,13 @@ if main_mode == "🛒 جرد الأصناف والكميات":
                     with col_sys:
                         st.metric("كمية النظام", f"{fmt_num(system_qty)}")
                     with col_act:
-                        actual_qty = st.number_input("الكمية الفعلية", min_value=0.0, step=1.0, value=float(row["ActualQty"]), key=f"act_{i}")
+                        actual_qty = st.number_input(
+                            "الكمية الفعلية",
+                            min_value=0.0,
+                            step=1.0,
+                            value=float(row["ActualQty"]),
+                            key=f"act_{match_key}_{i}"
+                        )
 
                 inventory_data.append({
                     "م": len(inventory_data) + 1,
@@ -341,6 +348,7 @@ if main_mode == "🛒 جرد الأصناف والكميات":
                     "اسم الصنف": item_name,
                     "كمية النظام": system_qty,
                     "الكمية الفعلية": actual_qty,
+                    "الفرق": clean_tiny_float(actual_qty - system_qty),
                 })
                 st.markdown("---")
 
@@ -446,7 +454,7 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 quick_lines.append(f"<p style='margin: 5px 0;'><b>{name}:</b> {quick_label}</p>")
 
                 item_cards_html.append(f"""
-                <div style="background: #151f32; padding: 12px; border-radius: 10px; border: 1px solid #29364b; margin-bottom: 10px;">
+                <div class="product-card">
                     <h4 style="margin: 0 0 6px 0; color: #38bdf8;">{name}</h4>
                     <p style="margin: 2px 0;"><b>إجمالي الصنف (فوق + تحت):</b> سيستم <b>{fmt_num(tot_s)}</b> مقابل فعلي <b>{fmt_num(tot_a)}</b> ← <b>{describe_diff(tot_d)}</b></p>
                     <p style="margin: 2px 0; color: #cbd5e1; font-size: 14px;">فوق (المحل): {fmt_num(s_t)} ← {fmt_num(a_t)} ({describe_diff(d_t)}) | تحت (المخزن): {fmt_num(s_b)} ← {fmt_num(a_b)} ({describe_diff(d_b)})</p>
@@ -468,7 +476,7 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
                 })
 
             st.markdown(f"""
-            <div style="background: #151f32; padding: 14px; border-radius: 12px; border: 1px solid #29364b; margin-bottom: 16px;">
+            <div class="product-card" style="margin-bottom: 16px;">
                 {''.join(quick_lines)}
             </div>
             """, unsafe_allow_html=True)
@@ -701,19 +709,40 @@ else:
     tasks_schedule = {
         "🧊 السبت: جرد الثلاجة (الجبن، اللانشون، الألبان، الخضار، الصوصات، زبدة، سمنة)": False,
         "🗓️ الأحد والأربعاء (الدفعة الأولى): مناديل، حفاضات، مواد التنظيف، غسيل الملابس والصحون، عناية شخصية": False,
-        "🗓️ الإثنين: شيبس و سناكس، بسكويت وعلويات، نودلز، بقوليات سابية، إيس كريم، تمور، كاندي": False,
+        "🗓️ الإثنين: شيبس وسناكس، بسكويت وحلويات، نودلز، بقوليات سايبة، إيس كريم، تمور، كاندي": False,
         "📦 الثلاثاء: جرد المخزن الشامل (بهارات، زيت وزيتون، دقيق وسكر، كورن فليكس، بن، حبوب)": False,
-        "🗓️ الأربعاء والسبت (الدفعة الثانية): أخري استخدام مرة واحدة، بطاريات، منعمات الأقمشة، معطر جو، مبيدات حشرية": False,
+        "🗓️ الأربعاء والسبت (الدفعة الثانية): منتجات استخدام مرة واحدة، بطاريات، منعمات الأقمشة، معطر جو، مبيدات حشرية": False,
         "🗓️ الخميس: المتبقيات والأقسام الإضافية (مشروم، ورق عنب، مخلل، صلصة، ضيافة العيد)": False,
     }
-    if st.session_state.get("todo_week_num_v3") != week_num:
+
+    if st.session_state.get("todo_week_num_v3") != week_num or "tasks_state_v3" not in st.session_state:
         st.session_state["todo_week_num_v3"] = week_num
-        st.session_state["tasks_state_v3"] = tasks_schedule
-    done = sum(1 for v in st.session_state["tasks_state_v3"].values() if v)
-    for task_name in list(st.session_state["tasks_state_v3"].keys()):
-        st.session_state["tasks_state_v3"][task_name] = st.checkbox(
-            task_name, value=st.session_state["tasks_state_v3"][task_name], key=f"task_v3_{task_name}"
+        st.session_state["tasks_state_v3"] = tasks_schedule.copy()
+
+    states = st.session_state["tasks_state_v3"]
+    for idx, task_name in enumerate(list(tasks_schedule.keys())):
+        current_val = bool(states.get(task_name, False))
+        states[task_name] = st.checkbox(task_name, value=current_val, key=f"task_v3_{week_num}_{idx}")
+
+    done = sum(1 for v in states.values() if v)
+    total = len(tasks_schedule)
+    st.progress(done / total if total else 0.0)
+    st.metric("نسبة إنجاز جرد الأسبوع", f"{done} / {total}")
+
+    col_btn1, col_btn2 = st.columns(2)
+    with col_btn1:
+        if st.button("🔄 إعادة ضبط مهام الأسبوع"):
+            st.session_state["tasks_state_v3"] = tasks_schedule.copy()
+            st.rerun()
+    with col_btn2:
+        df_week = pd.DataFrame([
+            {"الأسبوع": week_num, "المجموعة": k, "الحالة": "مكتمل" if v else "غير مكتمل"}
+            for k, v in states.items()
+        ])
+        st.download_button(
+            "📥 تحميل تقرير جرد الأسبوع (Excel)",
+            convert_df_to_excel(df_week),
+            f"تقرير_جرد_الأسبوع_{week_num}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="dl_week"
         )
-    pct = (done / len(tasks_schedule)) * 100
-    st.progress(pct / 100)
-    st.write(f"نسبة الإنجاز: **{pct:.1f}%**")
