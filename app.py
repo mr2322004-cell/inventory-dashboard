@@ -81,35 +81,64 @@ def fmt_num(val):
     return f"{v}"
 
 def load_inventory_csv_or_excel(uploaded_file):
-    if uploaded_file.name.lower().endswith(".csv"):
+    uploaded_file.seek(0)
+    name_lower = uploaded_file.name.lower()
+
+    if name_lower.endswith(".csv"):
         df = pd.read_csv(uploaded_file, encoding="utf-8-sig", dtype=str)
     else:
-        df = pd.read_excel(uploaded_file, dtype=str)
+        uploaded_file.seek(0)
+        xls = pd.ExcelFile(uploaded_file)
+        sheet_name = xls.sheet_names[0]
+        uploaded_file.seek(0)
+        df = pd.read_excel(uploaded_file, sheet_name=sheet_name, dtype=str)
+
+    df = df.dropna(how="all").copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    code_col = next((c for c in df.columns if c.lower() in ["code", "كود", "رمز", "رمز المادة"]), None)
-    barcode_col = next((c for c in df.columns if c.lower() in ["barcode", "باركود"]), None)
-    detail_col = next((c for c in df.columns if c.lower() in ["detail", "صنف", "اسم الصنف", "اسم", "مادة", "اسم المادة"]), None)
-    sys_col = next((c for c in df.columns if any(k in c.lower() for k in ["systemqty", "كمية نظام", "الكمية الحالية", "دفترية", "نظام"])), None)
-    act_col = next((c for c in df.columns if any(k in c.lower() for k in ["actualqty", "الكمية الفعلية", "فعلي"])), None)
-    date_col = next((c for c in df.columns if c.lower() in ["date", "التاريخ", "تاريخ"]), None)
+    def find_col(candidates, fallback_idx=None):
+        for c in df.columns:
+            cl = c.lower().strip()
+            if any(k in cl for k in candidates):
+                return c
+        if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
+            return df.columns[fallback_idx]
+        return None
 
-    if detail_col is None:
-        detail_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
-    if sys_col is None:
-        sys_col = df.columns[-3] if len(df.columns) >= 3 else df.columns[-1]
-    if act_col is None:
-        act_col = df.columns[-2] if len(df.columns) >= 2 else df.columns[-1]
+    code_col = find_col(["code", "كود", "رمز", "الرقم"])
+    barcode_col = find_col(["barcode", "باركود", "ملاحظات"])
+    detail_col = find_col(["detail", "اسم الصنف", "الصنف", "اسم", "مادة"], fallback_idx=2 if len(df.columns) > 2 else 0)
+    sys_col = find_col(["systemqty", "كمية الوحدة الافتراضية", "كمية نظام", "الكمية الحالية", "دفترية", "افتراضية", "نظام"])
+    act_col = find_col(["actualqty", "الكمية المجرودة", "الكمية الفعلية", "مجرودة", "فعلي"])
+    diff_col = find_col(["فرق الجرد", "فرق", "diff"])
+    date_col = find_col(["date", "التاريخ", "تاريخ"])
 
     out = pd.DataFrame()
     out["Code"] = df[code_col].apply(format_code_as_text) if code_col else ""
     out["Barcode"] = df[barcode_col].apply(format_code_as_text) if barcode_col else ""
-    out["Detail"] = df[detail_col].astype(str).str.strip()
-    out["SystemQty"] = df[sys_col].apply(parse_number)
-    out["ActualQty"] = df[act_col].apply(parse_number)
+    out["Detail"] = df[detail_col].astype(str).str.strip() if detail_col else ""
+
+    mask_empty_code = out["Code"] == ""
+    split_codes = out.loc[mask_empty_code, "Detail"].apply(
+        lambda x: x.split(" - ", 1)[0].strip() if " - " in x else ""
+    )
+    out.loc[mask_empty_code, "Code"] = split_codes.apply(format_code_as_text)
+
+    out["SystemQty"] = df[sys_col].apply(parse_number) if sys_col else 0.0
+    if act_col:
+        out["ActualQty"] = df[act_col].apply(parse_number)
+    elif diff_col and sys_col:
+        out["ActualQty"] = (out["SystemQty"] + df[diff_col].apply(parse_number)).apply(clean_tiny_float)
+    else:
+        out["ActualQty"] = 0.0
+
     out["DateParsed"] = pd.to_datetime(df[date_col], errors="coerce") if date_col else pd.NaT
     out["SourceFile"] = uploaded_file.name
-    out = out[out["Detail"] != ""].copy()
+
+    out = out[
+        (out["Detail"] != "")
+        & (~out["Detail"].str.lower().isin(["nan", "none", "الإجمالي", "الاجمالي", "total"]))
+    ].copy()
     return out
 
 def consolidate_inventory_df(df, sys_mode="last"):
@@ -137,9 +166,13 @@ def consolidate_inventory_df(df, sys_mode="last"):
     return agg
 
 def load_multiple_inventory_files(uploaded_files, consolidate=True, sys_mode="last"):
-    dfs = [load_inventory_csv_or_excel(f) for f in uploaded_files]
+    dfs = []
+    for f in uploaded_files:
+        part = load_inventory_csv_or_excel(f)
+        if not part.empty:
+            dfs.append(part)
     if not dfs:
-        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "SourceFile"])
+        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "Count", "Sources", "SourceFile"])
     combined = pd.concat(dfs, ignore_index=True)
     return consolidate_inventory_df(combined, sys_mode=sys_mode) if consolidate else combined
 
@@ -426,6 +459,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     if master_file is not None:
         master_filename = master_file.name.strip().lower()
         try:
+            master_file.seek(0)
             df_m = pd.read_csv(master_file, encoding="utf-8-sig") if master_file.name.lower().endswith(".csv") else pd.read_excel(master_file)
             for val in df_m.iloc[:, 0].dropna():
                 val_str = str(val).strip()
@@ -629,96 +663,113 @@ elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)"
             key="var_shop_files"
         )
 
+    def process_files_safe(files, loc_label):
+        loaded = []
+        errors = []
+        for f in files or []:
+            try:
+                part = load_inventory_csv_or_excel(f)
+                if part.empty:
+                    errors.append(f"{f.name}: لا توجد صفوف صالحة بعد التنظيف")
+                else:
+                    loaded.append(part)
+            except Exception as e:
+                errors.append(f"{f.name}: {e}")
+        if not loaded:
+            return pd.DataFrame(), errors
+        combined = pd.concat(loaded, ignore_index=True)
+        cons = consolidate_inventory_df(combined, sys_mode=sys_mode_var)
+        return build_variance_table(cons, loc_label), errors
+
     if wh_var_files or shop_var_files:
-        try:
-            df_wh_var = pd.DataFrame()
-            df_shop_var = pd.DataFrame()
+        df_wh_var, wh_errs = process_files_safe(wh_var_files, "المخزن")
+        df_shop_var, shop_errs = process_files_safe(shop_var_files, "المحل")
 
-            if wh_var_files:
-                wh_cons = load_multiple_inventory_files(wh_var_files, consolidate=True, sys_mode=sys_mode_var)
-                df_wh_var = build_variance_table(wh_cons, "المخزن")
+        if not df_wh_var.empty:
+            st.session_state["cached_wh_var"] = df_wh_var
+        if not df_shop_var.empty:
+            st.session_state["cached_shop_var"] = df_shop_var
 
-            if shop_var_files:
-                shop_cons = load_multiple_inventory_files(shop_var_files, consolidate=True, sys_mode=sys_mode_var)
-                df_shop_var = build_variance_table(shop_cons, "المحل")
+        for err in wh_errs + shop_errs:
+            st.warning(f"⚠️ {err}")
+    else:
+        df_wh_var = st.session_state.get("cached_wh_var", pd.DataFrame())
+        df_shop_var = st.session_state.get("cached_shop_var", pd.DataFrame())
 
-            tab_wh, tab_shop, tab_both = st.tabs([
-                "🏭 المخزن والفروقات",
-                "🏪 المحل والفروقات",
-                "⚖️ مقارنة مجمعة وتحميل Excel"
-            ])
+    if not df_wh_var.empty or not df_shop_var.empty:
+        tab_wh, tab_shop, tab_both = st.tabs([
+            "🏭 المخزن والفروقات",
+            "🏪 المحل والفروقات",
+            "⚖️ مقارنة مجمعة وتحميل Excel"
+        ])
 
-            with tab_wh:
+        with tab_wh:
+            if not df_wh_var.empty:
+                c1, c2, c3 = st.columns(3)
+                c1.metric("إجمالي أصناف المخزن", len(df_wh_var))
+                c2.metric("إجمالي الزيادة", fmt_num(df_wh_var["كمية الزيادة"].sum()))
+                c3.metric("إجمالي الفقد (العجز)", fmt_num(df_wh_var["كمية الفقد (العجز)"].sum()))
+
+                st.dataframe(df_wh_var, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "📥 تحميل ملف المخزن والفروقات (Excel)",
+                    convert_multi_sheets_to_excel({
+                        "المخزن_الكل": df_wh_var,
+                        "المخزن_عجز": df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0],
+                        "المخزن_زيادة": df_wh_var[df_wh_var["كمية الزيادة"] > 0],
+                    }),
+                    "المخزن_والفروقات.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_wh_var"
+                )
+            else:
+                st.info("لم يتم رفع ملفات للمخزن بعد.")
+
+        with tab_shop:
+            if not df_shop_var.empty:
+                c1, c2, c3 = st.columns(3)
+                c1.metric("إجمالي أصناف المحل", len(df_shop_var))
+                c2.metric("إجمالي الزيادة", fmt_num(df_shop_var["كمية الزيادة"].sum()))
+                c3.metric("إجمالي الفقد (العجز)", fmt_num(df_shop_var["كمية الفقد (العجز)"].sum()))
+
+                st.dataframe(df_shop_var, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "📥 تحميل ملف المحل والفروقات (Excel)",
+                    convert_multi_sheets_to_excel({
+                        "المحل_الكل": df_shop_var,
+                        "المحل_عجز": df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0],
+                        "المحل_زيادة": df_shop_var[df_shop_var["كمية الزيادة"] > 0],
+                    }),
+                    "المحل_والفروقات.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_shop_var"
+                )
+            else:
+                st.info("لم يتم رفع ملفات للمحل بعد.")
+
+        with tab_both:
+            frames = [f for f in [df_wh_var, df_shop_var] if not f.empty]
+            if frames:
+                df_combined_var = pd.concat(frames, ignore_index=True)
+                st.dataframe(df_combined_var, use_container_width=True, hide_index=True)
+
+                sheets_all = {"الكل_المخزن_والمحل": df_combined_var}
                 if not df_wh_var.empty:
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("إجمالي أصناف المخزن", len(df_wh_var))
-                    c2.metric("إجمالي الزيادة", fmt_num(df_wh_var["كمية الزيادة"].sum()))
-                    c3.metric("إجمالي الفقد (العجز)", fmt_num(df_wh_var["كمية الفقد (العجز)"].sum()))
-
-                    st.dataframe(df_wh_var, use_container_width=True, hide_index=True)
-                    st.download_button(
-                        "📥 تحميل ملف المخزن والفروقات (Excel)",
-                        convert_multi_sheets_to_excel({
-                            "المخزن_الكل": df_wh_var,
-                            "المخزن_عجز": df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0],
-                            "المخزن_زيادة": df_wh_var[df_wh_var["كمية الزيادة"] > 0],
-                        }),
-                        "المخزن_والفروقات.xlsx",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_wh_var"
-                    )
-                else:
-                    st.info("لم يتم رفع ملفات للمخزن بعد.")
-
-            with tab_shop:
+                    sheets_all["المخزن_الكل"] = df_wh_var
+                    sheets_all["المخزن_عجز"] = df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0]
+                    sheets_all["المخزن_زيادة"] = df_wh_var[df_wh_var["كمية الزيادة"] > 0]
                 if not df_shop_var.empty:
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("إجمالي أصناف المحل", len(df_shop_var))
-                    c2.metric("إجمالي الزيادة", fmt_num(df_shop_var["كمية الزيادة"].sum()))
-                    c3.metric("إجمالي الفقد (العجز)", fmt_num(df_shop_var["كمية الفقد (العجز)"].sum()))
+                    sheets_all["المحل_الكل"] = df_shop_var
+                    sheets_all["المحل_عجز"] = df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0]
+                    sheets_all["المحل_زيادة"] = df_shop_var[df_shop_var["كمية الزيادة"] > 0]
 
-                    st.dataframe(df_shop_var, use_container_width=True, hide_index=True)
-                    st.download_button(
-                        "📥 تحميل ملف المحل والفروقات (Excel)",
-                        convert_multi_sheets_to_excel({
-                            "المحل_الكل": df_shop_var,
-                            "المحل_عجز": df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0],
-                            "المحل_زيادة": df_shop_var[df_shop_var["كمية الزيادة"] > 0],
-                        }),
-                        "المحل_والفروقات.xlsx",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_shop_var"
-                    )
-                else:
-                    st.info("لم يتم رفع ملفات للمحل بعد.")
-
-            with tab_both:
-                frames = [f for f in [df_wh_var, df_shop_var] if not f.empty]
-                if frames:
-                    df_combined_var = pd.concat(frames, ignore_index=True)
-                    st.dataframe(df_combined_var, use_container_width=True, hide_index=True)
-
-                    sheets_all = {"الكل_المخزن_والمحل": df_combined_var}
-                    if not df_wh_var.empty:
-                        sheets_all["المخزن_الكل"] = df_wh_var
-                        sheets_all["المخزن_عجز"] = df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0]
-                        sheets_all["المخزن_زيادة"] = df_wh_var[df_wh_var["كمية الزيادة"] > 0]
-                    if not df_shop_var.empty:
-                        sheets_all["المحل_الكل"] = df_shop_var
-                        sheets_all["المحل_عجز"] = df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0]
-                        sheets_all["المحل_زيادة"] = df_shop_var[df_shop_var["كمية الزيادة"] > 0]
-
-                    st.download_button(
-                        "📥 تحميل تقرير الفروقات المدمج (Excel متعدد الشيتات)",
-                        convert_multi_sheets_to_excel(sheets_all),
-                        "تقرير_الفروقات_المخزن_والمحل.xlsx",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_both_var"
-                    )
-                else:
-                    st.info("ارفع ملفات المخزن أو المحل أولاً.")
-        except Exception as e:
-            st.error(f"حدث خطأ أثناء قراءة ملفات الفروقات: {e}")
+                st.download_button(
+                    "📥 تحميل تقرير الفروقات المدمج (Excel متعدد الشيتات)",
+                    convert_multi_sheets_to_excel(sheets_all),
+                    "تقرير_الفروقات_المخزن_والمحل.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_both_var"
+                )
     else:
         st.info("👈 ارفع ملفات الإكسيل الخاصة بالمخزن و/أو المحل لبدء تحليل الفروقات.")
 
