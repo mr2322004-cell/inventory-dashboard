@@ -84,61 +84,76 @@ def fmt_num(val):
         return f"{int(v)}"
     return f"{v}"
 
-def read_excel_smart_header(uploaded_file):
-    uploaded_file.seek(0)
-    xls = pd.ExcelFile(uploaded_file)
-    sheet_name = xls.sheet_names[0]
-    uploaded_file.seek(0)
-    raw = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=None, dtype=str)
-    raw = raw.dropna(how="all").reset_index(drop=True)
-    if raw.empty:
-        return pd.DataFrame(), sheet_name
+def _find_col(columns, phrases, exclude=None):
+    exclude = exclude or []
+    for c in columns:
+        cl = c.lower().strip()
+        if any(ex in cl for ex in exclude):
+            continue
+        if any(k in cl for k in phrases):
+            return c
+    return None
 
-    keywords = ["صنف", "اسم", "مادة", "كود", "رمز", "باركود", "دفتر", "نظام", "افتراض", "فعلي", "مجرود", "فرق"]
-    best_row, best_score = 0, -1
-    for idx in range(min(len(raw), 15)):
-        row_vals = [str(x).strip().lower() for x in raw.iloc[idx].tolist() if pd.notna(x)]
-        score = sum(1 for v in row_vals if any(k in v for k in keywords))
-        if score > best_score:
-            best_score, best_row = score, idx
-
-    headers = [
-        str(x).strip() if pd.notna(x) and str(x).strip() != "" else f"col_{i}"
-        for i, x in enumerate(raw.iloc[best_row].tolist())
-    ]
-    df = raw.iloc[best_row + 1:].copy()
-    df.columns = headers
-    return df.dropna(how="all").reset_index(drop=True), sheet_name
-
-def load_inventory_csv_or_excel(uploaded_file):
+def load_inventory_csv_or_excel(uploaded_file, return_meta=False):
     uploaded_file.seek(0)
     name_lower = uploaded_file.name.lower()
+    sheet_used = "CSV"
+    keywords = ["صنف", "اسم", "مادة", "كود", "رمز", "باركود", "دفتر", "نظام", "افتراض", "فعلي", "مجرود", "فرق"]
+
     if name_lower.endswith(".csv"):
         df = pd.read_csv(uploaded_file, encoding="utf-8-sig", dtype=str)
     else:
-        df, _ = read_excel_smart_header(uploaded_file)
+        xls = pd.ExcelFile(uploaded_file)
+        candidates = []
+        for sname in xls.sheet_names:
+            uploaded_file.seek(0)
+            raw = pd.read_excel(uploaded_file, sheet_name=sname, header=None, dtype=str)
+            raw = raw.dropna(how="all").reset_index(drop=True)
+            if raw.empty:
+                continue
+            best_row, best_score = 0, -1
+            for idx in range(min(len(raw), 15)):
+                row_vals = [str(x).strip().lower() for x in raw.iloc[idx].tolist() if pd.notna(x)]
+                score = sum(1 for v in row_vals if any(k in v for k in keywords))
+                if score > best_score:
+                    best_score, best_row = score, idx
+            headers = [
+                str(x).strip() if pd.notna(x) and str(x).strip() != "" else f"col_{i}"
+                for i, x in enumerate(raw.iloc[best_row].tolist())
+            ]
+            part = raw.iloc[best_row + 1:].copy()
+            part.columns = headers
+            part = part.dropna(how="all").reset_index(drop=True)
+            if part.empty:
+                continue
+            cols_clean = [str(c).strip() for c in part.columns]
+            has_sys = _find_col(cols_clean, ["systemqty", "كمية الوحدة الافتراضية", "دفترية", "الدفتر", "افتراضية", "رصيد النظام", "كمية نظام", "نظام"], exclude=["فعلي", "مجرود", "فرق", "زيادة", "عجز", "فقد"]) is not None
+            has_act = _find_col(cols_clean, ["actualqty", "الكمية المجرودة", "الكمية الفعلية", "الفعلي", "مجرودة", "فعلي"], exclude=["دفتر", "نظام", "فرق", "زيادة", "عجز", "فقد"]) is not None
+            rank = (2 if has_sys else 0) + (2 if has_act else 0) + max(best_score, 0)
+            candidates.append((rank, len(part), sname, part))
+
+        if not candidates:
+            empty_df = pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "DateParsed", "SourceFile"])
+            meta = {"الملف": uploaded_file.name, "الشيت": "-", "عمود_الكود": "-", "عمود_الصنف": "-", "عمود_الدفترية": "❌ فارغ", "عمود_الفعلية": "❌ فارغ", "عدد_الصفوف": 0}
+            return (empty_df, meta) if return_meta else empty_df
+
+        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, _, sheet_used, df = candidates[0]
 
     if df.empty:
-        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "DateParsed", "SourceFile"])
+        empty_df = pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "DateParsed", "SourceFile"])
+        meta = {"الملف": uploaded_file.name, "الشيت": sheet_used, "عمود_الكود": "-", "عمود_الصنف": "-", "عمود_الدفترية": "❌ فارغ", "عمود_الفعلية": "❌ فارغ", "عدد_الصفوف": 0}
+        return (empty_df, meta) if return_meta else empty_df
 
+    df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    def find_col(phrases, exclude=None):
-        exclude = exclude or []
-        for c in df.columns:
-            cl = c.lower().strip()
-            if any(ex in cl for ex in exclude):
-                continue
-            if any(k in cl for k in phrases):
-                return c
-        return None
-
-    code_col = find_col(["code", "كود", "رمز المادة", "رمز"], exclude=["باركود"])
-    barcode_col = find_col(["barcode", "باركود"])
-    detail_col = find_col(["detail", "اسم الصنف", "الصنف", "اسم المادة", "مادة", "اسم"])
-    sys_col = find_col(["systemqty", "كمية الوحدة الافتراضية", "دفترية", "افتراضية", "كمية نظام", "نظام"], exclude=["فعلي", "مجرود", "فرق"])
-    act_col = find_col(["actualqty", "الكمية المجرودة", "الكمية الفعلية", "مجرودة", "فعلي"], exclude=["دفتر", "نظام", "فرق"])
-    date_col = find_col(["date", "التاريخ", "تاريخ"])
+    code_col = _find_col(df.columns, ["code", "كود", "رمز المادة", "رمز"], exclude=["باركود", "اسم"])
+    barcode_col = _find_col(df.columns, ["barcode", "باركود"])
+    detail_col = _find_col(df.columns, ["detail", "اسم الصنف", "الصنف", "اسم المادة", "اسم", "مادة"])
+    sys_col = _find_col(df.columns, ["systemqty", "كمية الوحدة الافتراضية", "دفترية", "الدفتر", "افتراضية", "رصيد النظام", "كمية نظام", "نظام"], exclude=["فعلي", "مجرود", "فرق", "زيادة", "عجز", "فقد"])
+    act_col = _find_col(df.columns, ["actualqty", "الكمية المجرودة", "الكمية الفعلية", "الفعلي", "مجرودة", "فعلي"], exclude=["دفتر", "نظام", "فرق", "زيادة", "عجز", "فقد"])
+    date_col = _find_col(df.columns, ["date", "التاريخ", "تاريخ"])
 
     if detail_col is None:
         detail_col = df.columns[2] if len(df.columns) > 2 else df.columns[0]
@@ -160,9 +175,19 @@ def load_inventory_csv_or_excel(uploaded_file):
 
     out = out[
         (out["Detail"] != "")
-        & (~out["Detail"].str.lower().isin(["nan", "none", "الإجمالي", "الاجمالي", "total"]))
+        & (~out["Detail"].str.lower().isin(["nan", "none", "الإجمالي", "الاجمالي", "total", "المجموع"]))
     ].copy()
-    return out
+
+    meta = {
+        "الملف": uploaded_file.name,
+        "الشيت": sheet_used,
+        "عمود_الكود": code_col or "❌ غير موجود",
+        "عمود_الصنف": detail_col or "❌ غير موجود",
+        "عمود_الدفترية": sys_col or "❌ غير موجود (صفر)",
+        "عمود_الفعلية": act_col or "❌ غير موجود (صفر)",
+        "عدد_الصفوف": len(out),
+    }
+    return (out, meta) if return_meta else out
 
 def consolidate_inventory_df(df, sys_mode="last"):
     if df.empty:
@@ -187,28 +212,33 @@ def consolidate_inventory_df(df, sys_mode="last"):
     agg["ActualQty"] = agg["ActualQty"].apply(clean_tiny_float)
     return agg
 
-def load_multiple_inventory_files(uploaded_files, consolidate=True, sys_mode="last"):
-    dfs = []
+def load_multiple_inventory_files(uploaded_files, consolidate=True, sys_mode="last", return_meta=False):
+    dfs, metas = [], []
     for f in uploaded_files:
-        part = load_inventory_csv_or_excel(f)
+        part, meta = load_inventory_csv_or_excel(f, return_meta=True)
+        metas.append(meta)
         if not part.empty:
             dfs.append(part)
     if not dfs:
-        return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "Count", "Sources", "SourceFile"])
+        empty = pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "Count", "Sources", "SourceFile"])
+        return (empty, metas) if return_meta else empty
     combined = pd.concat(dfs, ignore_index=True)
-    return consolidate_inventory_df(combined, sys_mode=sys_mode) if consolidate else combined
+    res = consolidate_inventory_df(combined, sys_mode=sys_mode) if consolidate else combined
+    return (res, metas) if return_meta else res
 
 def build_variance_from_files(files, location_label, consolidate=False, sys_mode="last"):
-    frames = []
+    frames, metas = [], []
     for f in files or []:
-        part = load_inventory_csv_or_excel(f)
+        part, meta = load_inventory_csv_or_excel(f, return_meta=True)
+        metas.append(meta)
         if not part.empty:
             frames.append(part)
     if not frames:
-        return pd.DataFrame(columns=[
+        empty = pd.DataFrame(columns=[
             "الموقع", "الكود", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية",
             "الفرق", "كمية الزيادة", "كمية الفقد (العجز)", "الحالة"
         ])
+        return empty, metas
 
     df = pd.concat(frames, ignore_index=True)
     if consolidate:
@@ -224,7 +254,7 @@ def build_variance_from_files(files, location_label, consolidate=False, sys_mode
     out["كمية الزيادة"] = out["الفرق"].apply(lambda x: x if x > 0 else 0.0)
     out["كمية الفقد (العجز)"] = out["الفرق"].apply(lambda x: -x if x < 0 else 0.0)
     out["الحالة"] = out["الفرق"].apply(lambda x: "زيادة" if x > 0 else ("فقد (عجز)" if x < 0 else "مصفى / مظبوط"))
-    return out.sort_values(by="الفرق", ascending=True).reset_index(drop=True)
+    return out.sort_values(by="الفرق", ascending=True).reset_index(drop=True), metas
 
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
@@ -254,6 +284,16 @@ def short_loss_gain_label(diff_val):
     if d > 0:
         return f"زيادة {fmt_num(d)}"
     return "مظبوط 0"
+
+def show_meta_diagnostics(metas, label):
+    if not metas:
+        return
+    df_m = pd.DataFrame(metas)
+    missing_sys = [m["الملف"] for m in metas if "غير موجود" in str(m.get("عمود_الدفترية", ""))]
+    if missing_sys:
+        st.warning(f"⚠️ في ({label}) لم يتم العثور على عمود الكمية الدفترية في: {', '.join(missing_sys)} — لذلك أخذت صفر.")
+    with st.expander(f"🔍 فحص الأعمدة المكتشفة ({label})"):
+        st.dataframe(df_m, use_container_width=True, hide_index=True)
 
 def render_location_reports(df_loc, prefix, filename):
     if df_loc.empty:
@@ -312,7 +352,8 @@ if main_mode == "🛒 جرد الأصناف والكميات":
 
     if qty_files:
         try:
-            df_qty = load_multiple_inventory_files(qty_files, consolidate=True, sys_mode="last")
+            df_qty, metas = load_multiple_inventory_files(qty_files, consolidate=True, sys_mode="last", return_meta=True)
+            show_meta_diagnostics(metas, "جرد الأصناف")
             st.success(f"تم قراءة {len(qty_files)} ملف بنجاح! عدد الأصناف بعد التجميع: {len(df_qty)}")
             st.markdown("---")
             inventory_data = []
@@ -397,8 +438,10 @@ elif main_mode == "🔄 مقارنة المخزن والمحل (مناقلة و�
 
     if shop_files and wh_files:
         try:
-            df_shop = load_multiple_inventory_files(shop_files, consolidate=True, sys_mode=sys_mode_comp)
-            df_wh = load_multiple_inventory_files(wh_files, consolidate=True, sys_mode=sys_mode_comp)
+            df_shop, shop_meta = load_multiple_inventory_files(shop_files, consolidate=True, sys_mode=sys_mode_comp, return_meta=True)
+            df_wh, wh_meta = load_multiple_inventory_files(wh_files, consolidate=True, sys_mode=sys_mode_comp, return_meta=True)
+            show_meta_diagnostics(shop_meta, "المحل - مقارنة")
+            show_meta_diagnostics(wh_meta, "المخزن - مقارنة")
 
             st.info(f"تم دمج {len(shop_files)} ملف للمحل (فوق) و {len(wh_files)} ملف للمخزن (تحت).")
 
@@ -560,7 +603,8 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                 st.warning("اختر ملفاً واحداً على الأقل لعرض الحساب.")
                 st.stop()
 
-            combined_eq = load_multiple_inventory_files(active_files, consolidate=False)
+            combined_eq, eq_meta = load_multiple_inventory_files(active_files, consolidate=False, return_meta=True)
+            show_meta_diagnostics(eq_meta, "معادلة الجرد اليومي")
             combined_eq = combined_eq.sort_values(by=["DateParsed", "SourceFile"], na_position="first")
 
             def get_official_code(row):
@@ -669,8 +713,10 @@ elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)"
     wh_files = col_wh.file_uploader("🏭 ملفات إكسيل المخزن والفروقات:", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="wh_var")
     shop_files = col_sh.file_uploader("🏪 ملفات إكسيل المحل والفروقات:", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="shop_var")
 
-    df_wh = build_variance_from_files(wh_files, "المخزن", consolidate=consolidate_mode, sys_mode=sys_mode_var)
-    df_shop = build_variance_from_files(shop_files, "المحل", consolidate=consolidate_mode, sys_mode=sys_mode_var)
+    df_wh, wh_meta = build_variance_from_files(wh_files, "المخزن", consolidate=consolidate_mode, sys_mode=sys_mode_var)
+    df_shop, shop_meta = build_variance_from_files(shop_files, "المحل", consolidate=consolidate_mode, sys_mode=sys_mode_var)
+    show_meta_diagnostics(wh_meta, "المخزن - فروقات")
+    show_meta_diagnostics(shop_meta, "المحل - فروقات")
 
     if not df_wh.empty or not df_shop.empty:
         tab_wh, tab_shop, tab_both = st.tabs(["🏭 تقارير المخزن", "🏪 تقارير المحل", "⚖️ ملف مدمج"])
