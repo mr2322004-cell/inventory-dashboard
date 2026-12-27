@@ -24,7 +24,7 @@ html, body, [class*="css"] {font-family: 'Cairo', sans-serif; direction: rtl;}
 """, unsafe_allow_html=True)
 
 st.title("📦 متابعة محمد قطان - نظام إدارة المخازن والجرد الذكي")
-st.caption("تقارير الجرد السنوي المدمجة + معادلة الجرد اليومي المدمج + ملفات الفروقات")
+st.caption("تقارير الجرد السنوي المدمجة + معادلة الجرد اليومي المدمج + ملفات الفروقات + تقرير الفوارق الرئيسي")
 
 main_mode = st.sidebar.radio(
     "📂 الأقسام الرئيسية:",
@@ -32,6 +32,7 @@ main_mode = st.sidebar.radio(
         "📋 تقارير الجرد السنوي المدمجة",
         "🧮 معادلة الجرد اليومي المدمج",
         "📊 ملفات الفروقات (المخزن والمحل)",
+        "⚖️ جرد ومقارنة الفوارق",
     ]
 )
 
@@ -320,7 +321,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 # ---------------------------------------------------------
 # 3. ملفات الفروقات (المخزن والمحل) — تقرير مستقل لكل جهة
 # ---------------------------------------------------------
-else:
+elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)":
     st.subheader("📊 ملفات الفروقات (تقرير مستقل لكل جهة)")
     report_target = st.radio(
         "اختر التقرير المطلوب فتحه:",
@@ -386,3 +387,103 @@ else:
             )
         else:
             st.info("👈 ارفع ملفات فروقات المحل لعرض خاناته.")
+
+# ---------------------------------------------------------
+# 4. جرد ومقارنة الفوارق (تقرير الفوارق الرئيسي)
+# ---------------------------------------------------------
+else:
+    st.subheader("⚖️ تقرير الفوارق الرئيسي (متابعة المشاكل وتقارير الأسبوع)")
+    st.caption("ارفع شيت الفوارق الرئيسي وشيتات تقارير الأسبوع لمعرفة المتبقي (اللي لسه مخلصش) واللي تم حله.")
+
+    col_main, col_week = st.columns(2)
+    with col_main:
+        main_diff_file = st.file_uploader(
+            "📄 1. شيت الفوارق الرئيسي (المشاكل):",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=False,
+            key="main_diff_sheet"
+        )
+    with col_week:
+        week_report_files = st.file_uploader(
+            "🗂️ 2. شيتات تقارير الأسبوع (متعدد):",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="week_diff_sheets"
+        )
+
+    resolve_mode = st.radio(
+        "اعتبار المشكلة «تم حلها» عند:",
+        [
+            "ظهور الصنف في تقارير الأسبوع مع فرق = 0 (أو تطابق)",
+            "مجرد ظهور الصنف في تقارير الأسبوع بأي كمية",
+        ],
+        horizontal=True,
+        key="resolve_mode_radio"
+    )
+
+    if main_diff_file and week_report_files:
+        df_main = agg_counted(load_counted_files([main_diff_file], "الفوارق الرئيسي"))
+        df_week = agg_counted(load_counted_files(week_report_files, "تقارير الأسبوع"))
+
+        merged_tracker = pd.merge(
+            df_main,
+            df_week[["رمز الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "عدد السطور"]].rename(
+                columns={
+                    "الكمية الدفترية": "دفتري الأسبوع",
+                    "الكمية المجرودة": "مجرود الأسبوع",
+                    "الفرق (دفتري - فعلي)": "فرق الأسبوع",
+                    "عدد السطور": "مرات الظهور بالأسبوع",
+                }
+            ),
+            on="رمز الصنف",
+            how="left"
+        )
+
+        merged_tracker["مرات الظهور بالأسبوع"] = merged_tracker["مرات الظهور بالأسبوع"].fillna(0).astype(int)
+        merged_tracker["فرق الأسبوع"] = merged_tracker["فرق الأسبوع"].apply(
+            lambda x: parse_number(x) if pd.notna(x) else None
+        )
+
+        if resolve_mode.startswith("ظهور الصنف"):
+            is_resolved = (merged_tracker["مرات الظهور بالأسبوع"] > 0) & (
+                merged_tracker["فرق الأسبوع"].fillna(999999).abs() < 1e-4
+            )
+        else:
+            is_resolved = merged_tracker["مرات الظهور بالأسبوع"] > 0
+
+        merged_tracker["حالة المتابعة"] = is_resolved.map(
+            lambda ok: "تم الحل" if ok else "لسه مخلصش"
+        )
+
+        df_pending = merged_tracker[merged_tracker["حالة المتابعة"] == "لسه مخلصش"].copy()
+        df_resolved = merged_tracker[merged_tracker["حالة المتابعة"] == "تم الحل"].copy()
+
+        m1, m2, m3 = st.columns(3)
+        m1.metric("إجمالي مشاكل الشيت الرئيسي", f"{len(merged_tracker):,}")
+        m2.metric("الناقص / لسه مخلصش", f"{len(df_pending):,}")
+        m3.metric("تم حلها / تسويتها", f"{len(df_resolved):,}")
+
+        tab_pending, tab_resolved, tab_all_track = st.tabs([
+            "⏳ الناقص (لسه مخلصش)",
+            "✅ تم حلها / تسويتها",
+            "📋 التقرير الرئيسي الكامل",
+        ])
+        with tab_pending:
+            st.dataframe(df_pending, use_container_width=True, hide_index=True)
+        with tab_resolved:
+            st.dataframe(df_resolved, use_container_width=True, hide_index=True)
+        with tab_all_track:
+            st.dataframe(merged_tracker, use_container_width=True, hide_index=True)
+
+        st.download_button(
+            "📥 تحميل تقرير الفوارق الرئيسي (Excel)",
+            convert_multi_sheets_to_excel({
+                "الناقص_لسه_مخلصش": df_pending,
+                "تم_حلها": df_resolved,
+                "التقرير_الرئيسي_الكامل": merged_tracker,
+            }),
+            "تقرير_الفوارق_الرئيسي.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    else:
+        st.info("👈 ارفع شيت الفوارق الرئيسي في الخانة الأولى، وشيتات تقارير الأسبوع في الخانة الثانية.")
