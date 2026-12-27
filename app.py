@@ -60,7 +60,10 @@ def format_code_as_text(val):
 def parse_number(val, tol=1e-4):
     if pd.isna(val):
         return 0.0
-    s = str(val).strip().replace(",", "")
+    s = str(val).strip().replace(",", "").replace("٬", "")
+    # دعم الأرقام السالبة المكتوبة بين قوسين مثل (12)
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
     if s == "" or s.lower() in ["nan", "none", "null", "-"]:
         return 0.0
     try:
@@ -80,43 +83,82 @@ def fmt_num(val):
         return f"{int(v)}"
     return f"{v}"
 
-def load_inventory_csv_or_excel(uploaded_file):
+def read_excel_smart_header(uploaded_file):
+    uploaded_file.seek(0)
+    xls = pd.ExcelFile(uploaded_file)
+    sheet_name = xls.sheet_names[0]
+    uploaded_file.seek(0)
+    raw = pd.read_excel(uploaded_file, sheet_name=sheet_name, header=None, dtype=str)
+    raw = raw.dropna(how="all").reset_index(drop=True)
+    if raw.empty:
+        return pd.DataFrame(), sheet_name
+
+    keywords = [
+        "صنف", "اسم", "مادة", "كود", "رمز", "باركود",
+        "دفتر", "نظام", "افتراض", "فعلي", "مجرود", "فرق", "عجز", "زيادة", "رصيد"
+    ]
+    best_row = 0
+    best_score = -1
+    scan_limit = min(len(raw), 15)
+    for idx in range(scan_limit):
+        row_vals = [str(x).strip().lower() for x in raw.iloc[idx].tolist() if pd.notna(x)]
+        score = sum(1 for v in row_vals if any(k in v for k in keywords))
+        if score > best_score:
+            best_score = score
+            best_row = idx
+
+    headers = [str(x).strip() if pd.notna(x) and str(x).strip() != "" else f"col_{i}" for i, x in enumerate(raw.iloc[best_row].tolist())]
+    df = raw.iloc[best_row + 1:].copy()
+    df.columns = headers
+    df = df.dropna(how="all").reset_index(drop=True)
+    return df, sheet_name
+
+def load_inventory_csv_or_excel(uploaded_file, return_debug=False):
     uploaded_file.seek(0)
     name_lower = uploaded_file.name.lower()
 
     if name_lower.endswith(".csv"):
         df = pd.read_csv(uploaded_file, encoding="utf-8-sig", dtype=str)
+        sheet_name = "CSV"
     else:
-        uploaded_file.seek(0)
-        xls = pd.ExcelFile(uploaded_file)
-        sheet_name = xls.sheet_names[0]
-        uploaded_file.seek(0)
-        df = pd.read_excel(uploaded_file, sheet_name=sheet_name, dtype=str)
+        df, sheet_name = read_excel_smart_header(uploaded_file)
 
-    df = df.dropna(how="all").copy()
+    if df.empty:
+        empty_df = pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "DateParsed", "SourceFile"])
+        return (empty_df, {"file": uploaded_file.name, "sheet": sheet_name, "rows": 0}) if return_debug else empty_df
+
     df.columns = [str(c).strip() for c in df.columns]
 
-    def find_col(candidates, fallback_idx=None):
+    def find_col(exact_or_phrases, exclude_phrases=None):
+        exclude_phrases = exclude_phrases or []
         for c in df.columns:
             cl = c.lower().strip()
-            if any(k in cl for k in candidates):
+            if any(ex in cl for ex in exclude_phrases):
+                continue
+            if any(k in cl for k in exact_or_phrases):
                 return c
-        if fallback_idx is not None and 0 <= fallback_idx < len(df.columns):
-            return df.columns[fallback_idx]
         return None
 
-    code_col = find_col(["code", "كود", "رمز", "الرقم"])
-    barcode_col = find_col(["barcode", "باركود", "ملاحظات"])
-    detail_col = find_col(["detail", "اسم الصنف", "الصنف", "اسم", "مادة"], fallback_idx=2 if len(df.columns) > 2 else 0)
-    sys_col = find_col(["systemqty", "كمية الوحدة الافتراضية", "كمية نظام", "الكمية الحالية", "دفترية", "افتراضية", "نظام"])
-    act_col = find_col(["actualqty", "الكمية المجرودة", "الكمية الفعلية", "مجرودة", "فعلي"])
-    diff_col = find_col(["فرق الجرد", "فرق", "diff"])
-    date_col = find_col(["date", "التاريخ", "تاريخ"])
+    code_col = find_col(["code", "كود", "رمز المادة", "رمز"], exclude_phrases=["باركود"])
+    barcode_col = find_col(["barcode", "باركود"])
+    detail_col = find_col(["detail", "اسم الصنف", "الصنف", "اسم المادة", "مادة", "البيان", "اسم"])
+    sys_col = find_col(
+        ["systemqty", "الكمية الدفترية", "دفترية", "كمية الوحدة الافتراضية", "افتراضية", "كمية نظام", "الكمية الحالية", "رصيد النظام", "نظام"],
+        exclude_phrases=["فعلي", "مجرود", "فرق", "زيادة", "عجز", "فقد"]
+    )
+    act_col = find_col(
+        ["actualqty", "الكمية الفعلية", "الكمية المجرودة", "مجرودة", "فعلي", "الجرد الفعلي"],
+        exclude_phrases=["دفتر", "نظام", "فرق", "زيادة", "عجز", "فقد"]
+    )
+    diff_col = find_col(["فرق الجرد", "الفرق", "فرق", "diff", "variance"])
+
+    if detail_col is None:
+        detail_col = df.columns[1] if len(df.columns) > 1 else df.columns[0]
 
     out = pd.DataFrame()
     out["Code"] = df[code_col].apply(format_code_as_text) if code_col else ""
     out["Barcode"] = df[barcode_col].apply(format_code_as_text) if barcode_col else ""
-    out["Detail"] = df[detail_col].astype(str).str.strip() if detail_col else ""
+    out["Detail"] = df[detail_col].astype(str).str.strip()
 
     mask_empty_code = out["Code"] == ""
     split_codes = out.loc[mask_empty_code, "Detail"].apply(
@@ -124,25 +166,38 @@ def load_inventory_csv_or_excel(uploaded_file):
     )
     out.loc[mask_empty_code, "Code"] = split_codes.apply(format_code_as_text)
 
-    out["SystemQty"] = df[sys_col].apply(parse_number) if sys_col else 0.0
-    if act_col:
-        out["ActualQty"] = df[act_col].apply(parse_number)
-    elif diff_col and sys_col:
-        out["ActualQty"] = (out["SystemQty"] + df[diff_col].apply(parse_number)).apply(clean_tiny_float)
-    else:
-        out["ActualQty"] = 0.0
+    sys_series = df[sys_col].apply(parse_number) if sys_col else pd.Series([0.0] * len(df), index=df.index)
+    act_series = df[act_col].apply(parse_number) if act_col else pd.Series([0.0] * len(df), index=df.index)
+    diff_series = df[diff_col].apply(parse_number) if diff_col else None
 
-    out["DateParsed"] = pd.to_datetime(df[date_col], errors="coerce") if date_col else pd.NaT
+    # لو الدفتري غير موجود والفرق موجود مع الفعلي، نحسب الدفتري = الفعلي - الفرق
+    if sys_col is None and act_col is not None and diff_series is not None:
+        sys_series = (act_series - diff_series).apply(clean_tiny_float)
+    # لو الفعلي غير موجود والفرق موجود مع الدفتري، نحسب الفعلي = الدفتري + الفرق
+    elif act_col is None and sys_col is not None and diff_series is not None:
+        act_series = (sys_series + diff_series).apply(clean_tiny_float)
+
+    out["SystemQty"] = sys_series.apply(clean_tiny_float)
+    out["ActualQty"] = act_series.apply(clean_tiny_float)
+    out["DateParsed"] = pd.NaT
     out["SourceFile"] = uploaded_file.name
 
     out = out[
         (out["Detail"] != "")
-        & (~out["Detail"].str.lower().isin(["nan", "none", "الإجمالي", "الاجمالي", "total"]))
+        & (~out["Detail"].str.lower().isin(["nan", "none", "الإجمالي", "الاجمالي", "total", "المجموع"]))
     ].copy()
-    return out
+
+    debug_info = {
+        "file": uploaded_file.name,
+        "sheet": sheet_name,
+        "rows": len(out),
+        "sys_col": sys_col,
+        "act_col": act_col,
+        "diff_col": diff_col,
+    }
+    return (out, debug_info) if return_debug else out
 
 def consolidate_inventory_df(df, sys_mode="last"):
-    """دمج الأصناف المكررة: السيستم first/last بعد الترتيب الزمني، والفعلي مجموع القراءات (sum)."""
     if df.empty:
         return pd.DataFrame(columns=["MatchKey", "Code", "Barcode", "Detail", "SystemQty", "ActualQty", "Count", "Sources"])
     work = df.copy()
@@ -605,10 +660,12 @@ elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)"
 
     def process_files_safe(files, loc_label):
         loaded = []
+        debugs = []
         errors = []
         for f in files or []:
             try:
-                part = load_inventory_csv_or_excel(f)
+                part, dbg = load_inventory_csv_or_excel(f, return_debug=True)
+                debugs.append(dbg)
                 if part.empty:
                     errors.append(f"{f.name}: لا توجد صفوف صالحة بعد التنظيف")
                 else:
@@ -616,14 +673,15 @@ elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)"
             except Exception as e:
                 errors.append(f"{f.name}: {e}")
         if not loaded:
-            return pd.DataFrame(), errors
+            return pd.DataFrame(), errors, debugs
         combined = pd.concat(loaded, ignore_index=True)
         cons = consolidate_inventory_df(combined, sys_mode=sys_mode_var)
-        return build_variance_table(cons, loc_label), errors
+        return build_variance_table(cons, loc_label), errors, debugs
 
+    wh_dbg, shop_dbg = [], []
     if wh_var_files or shop_var_files:
-        df_wh_var, wh_errs = process_files_safe(wh_var_files, "المخزن")
-        df_shop_var, shop_errs = process_files_safe(shop_var_files, "المحل")
+        df_wh_var, wh_errs, wh_dbg = process_files_safe(wh_var_files, "المخزن")
+        df_shop_var, shop_errs, shop_dbg = process_files_safe(shop_var_files, "المحل")
 
         if not df_wh_var.empty:
             st.session_state["cached_wh_var"] = df_wh_var
@@ -635,6 +693,11 @@ elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)"
     else:
         df_wh_var = st.session_state.get("cached_wh_var", pd.DataFrame())
         df_shop_var = st.session_state.get("cached_shop_var", pd.DataFrame())
+
+    if wh_dbg or shop_dbg:
+        with st.expander("🔎 فحص الأعمدة المكتشفة من ملفات الإكسيل"):
+            st.write("المخزن:", wh_dbg)
+            st.write("المحل:", shop_dbg)
 
     def render_location_reports(df_loc, prefix, filename):
         if df_loc.empty:
