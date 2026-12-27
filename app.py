@@ -31,7 +31,7 @@ html, body, [class*="css"] {font-family: 'Cairo', sans-serif;}
 """, unsafe_allow_html=True)
 
 st.title("📦 متابعة محمد قطان - نظام إدارة المخازن والجرد الذكي")
-st.caption("جرد الأصناف مباشرة + مقارنة المحل والمخزن + معادلة الجرد اليومي + تقرير الأسبوع")
+st.caption("جرد الأصناف مباشرة + مقارنة المحل والمخزن + معادلة الجرد اليومي + ملفات الفروقات + تقرير الأسبوع")
 
 main_mode = st.sidebar.radio(
     "📂 الأقسام الرئيسية:",
@@ -39,6 +39,7 @@ main_mode = st.sidebar.radio(
         "🛒 جرد الأصناف والكميات",
         "🔄 مقارنة المخزن والمحل (مناقلة وتسوية)",
         "🧮 معادلة الجرد اليومي المدمج",
+        "📊 ملفات الفروقات (المخزن والمحل)",
         "✅ تقرير ومجموعات جرد الأسبوع"
     ]
 )
@@ -142,6 +143,31 @@ def load_multiple_inventory_files(uploaded_files, consolidate=True, sys_mode="la
     combined = pd.concat(dfs, ignore_index=True)
     return consolidate_inventory_df(combined, sys_mode=sys_mode) if consolidate else combined
 
+def build_variance_table(df_consolidated, location_label):
+    if df_consolidated.empty:
+        return pd.DataFrame(columns=[
+            "الموقع", "الكود", "اسم الصنف", "الكمية الدفترية", "الكمية الفعلية",
+            "الفرق", "كمية الزيادة", "كمية الفقد (العجز)", "الحالة", "عدد مرات الظهور", "الملفات"
+        ])
+    out = pd.DataFrame()
+    out["الموقع"] = location_label
+    out["الكود"] = df_consolidated.apply(
+        lambda r: r["Code"] if r["Code"] else (r["Barcode"] if r["Barcode"] else r["MatchKey"]),
+        axis=1
+    )
+    out["اسم الصنف"] = df_consolidated["Detail"]
+    out["الكمية الدفترية"] = df_consolidated["SystemQty"].apply(clean_tiny_float)
+    out["الكمية الفعلية"] = df_consolidated["ActualQty"].apply(clean_tiny_float)
+    out["الفرق"] = (out["الكمية الفعلية"] - out["الكمية الدفترية"]).apply(clean_tiny_float)
+    out["كمية الزيادة"] = out["الفرق"].apply(lambda x: x if x > 0 else 0.0)
+    out["كمية الفقد (العجز)"] = out["الفرق"].apply(lambda x: -x if x < 0 else 0.0)
+    out["الحالة"] = out["الفرق"].apply(
+        lambda x: "زيادة" if x > 0 else ("فقد (عجز)" if x < 0 else "مظبوط")
+    )
+    out["عدد مرات الظهور"] = df_consolidated["Count"].astype(int)
+    out["الملفات"] = df_consolidated["Sources"]
+    return out.sort_values(by="الفرق", ascending=True).reset_index(drop=True)
+
 def convert_df_to_excel(df_to_export):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
@@ -221,15 +247,14 @@ if main_mode == "🛒 جرد الأصناف والكميات":
                 })
                 st.markdown("---")
 
-            if st.button("💾 حفظ وتصدير تقرير الجرد (Excel)"):
-                df_result = pd.DataFrame(inventory_data)
-                excel_bytes = convert_df_to_excel(df_result)
-                st.download_button(
-                    "📥 تحميل تقرير الجرد (Excel)",
-                    excel_bytes,
-                    "تقرير_الجرد.xlsx",
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
+            df_result = pd.DataFrame(inventory_data)
+            excel_bytes = convert_df_to_excel(df_result)
+            st.download_button(
+                "📥 تحميل تقرير الجرد (Excel)",
+                excel_bytes,
+                "تقرير_الجرد.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
         except Exception as e:
             st.error(f"خطأ في قراءة الملف: {e}")
     else:
@@ -424,7 +449,7 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
                 st.warning(f"تم استبعاد {skipped_count} ملف يبدو أنه ملف رموز المواد حتى لا يفسد حساب الكميات.")
 
             if not filtered_eq_files:
-                st.error("لم يتبقَّ أي ملفات جرد يومي بعد استبعاد ملف الرموز. ارفع ملفات الجرد اليومي فقط.")
+                st.error("لم يتبقَّ أي ملفات جرد يومي بعد استبعاد ملف الرموز. ارفع ملفات الجرد اليومي فقط.")
                 st.stop()
 
             all_names = [ef.name for ef in filtered_eq_files]
@@ -471,7 +496,6 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
 
             eq_agg["الكمية الدفترية"] = eq_agg["الكمية الدفترية"].apply(clean_tiny_float)
             eq_agg["الكمية الفعلية"] = eq_agg["الكمية الفعلية"].apply(clean_tiny_float)
-            # حساب الفرق دائماً بعد التجميع (عدم جمع عمود Difference من الملفات)
             eq_agg["الفرق"] = (eq_agg["الكمية الفعلية"] - eq_agg["الكمية الدفترية"]).apply(clean_tiny_float)
             eq_agg["كمية الزيادة"] = eq_agg["الفرق"].apply(lambda x: x if x > 0 else 0.0)
             eq_agg["كمية الفقد (العجز)"] = eq_agg["الفرق"].apply(lambda x: -x if x < 0 else 0.0)
@@ -575,7 +599,131 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
         st.info("👈 يرجى رفع الملف الأساسي (رمز المادة) أولاً، ثم رفع ملفات الجرد اليومي لتظهر النتائج فوراً.")
 
 # ---------------------------------------------------------
-# 4. تقرير ومجموعات جرد الأسبوع
+# 4. ملفات الفروقات (المخزن والمحل)
+# ---------------------------------------------------------
+elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)":
+    st.subheader("📊 ملفات الفروقات (المخزن والفروقات + المحل والفروقات)")
+    st.caption("ارفع ملف أو أكثر من ملفات الإكسيل الخاصة بالمخزن، وملف أو أكثر الخاصة بالمحل لاستخراج الفروقات والعجز والزيادة وتحميلها.")
+
+    sys_mode_var = st.radio(
+        "طريقة أخذ رصيد النظام عند التكرار:",
+        options=["last", "first"],
+        format_func=lambda x: "أحدث قراءة (last)" if x == "last" else "أول قراءة (first)",
+        horizontal=True,
+        key="sys_mode_var"
+    )
+
+    col_var_wh, col_var_sh = st.columns(2)
+    with col_var_wh:
+        wh_var_files = st.file_uploader(
+            "🏭 ملفات إكسيل المخزن والفروقات (يقبل أكثر من ملف):",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="var_wh_files"
+        )
+    with col_var_sh:
+        shop_var_files = st.file_uploader(
+            "🏪 ملفات إكسيل المحل والفروقات (يقبل أكثر من ملف):",
+            type=["xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="var_shop_files"
+        )
+
+    if wh_var_files or shop_var_files:
+        try:
+            df_wh_var = pd.DataFrame()
+            df_shop_var = pd.DataFrame()
+
+            if wh_var_files:
+                wh_cons = load_multiple_inventory_files(wh_var_files, consolidate=True, sys_mode=sys_mode_var)
+                df_wh_var = build_variance_table(wh_cons, "المخزن")
+
+            if shop_var_files:
+                shop_cons = load_multiple_inventory_files(shop_var_files, consolidate=True, sys_mode=sys_mode_var)
+                df_shop_var = build_variance_table(shop_cons, "المحل")
+
+            tab_wh, tab_shop, tab_both = st.tabs([
+                "🏭 المخزن والفروقات",
+                "🏪 المحل والفروقات",
+                "⚖️ مقارنة مجمعة وتحميل Excel"
+            ])
+
+            with tab_wh:
+                if not df_wh_var.empty:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("إجمالي أصناف المخزن", len(df_wh_var))
+                    c2.metric("إجمالي الزيادة", fmt_num(df_wh_var["كمية الزيادة"].sum()))
+                    c3.metric("إجمالي الفقد (العجز)", fmt_num(df_wh_var["كمية الفقد (العجز)"].sum()))
+
+                    st.dataframe(df_wh_var, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "📥 تحميل ملف المخزن والفروقات (Excel)",
+                        convert_multi_sheets_to_excel({
+                            "المخزن_الكل": df_wh_var,
+                            "المخزن_عجز": df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0],
+                            "المخزن_زيادة": df_wh_var[df_wh_var["كمية الزيادة"] > 0],
+                        }),
+                        "المخزن_والفروقات.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_wh_var"
+                    )
+                else:
+                    st.info("لم يتم رفع ملفات للمخزن بعد.")
+
+            with tab_shop:
+                if not df_shop_var.empty:
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("إجمالي أصناف المحل", len(df_shop_var))
+                    c2.metric("إجمالي الزيادة", fmt_num(df_shop_var["كمية الزيادة"].sum()))
+                    c3.metric("إجمالي الفقد (العجز)", fmt_num(df_shop_var["كمية الفقد (العجز)"].sum()))
+
+                    st.dataframe(df_shop_var, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        "📥 تحميل ملف المحل والفروقات (Excel)",
+                        convert_multi_sheets_to_excel({
+                            "المحل_الكل": df_shop_var,
+                            "المحل_عجز": df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0],
+                            "المحل_زيادة": df_shop_var[df_shop_var["كمية الزيادة"] > 0],
+                        }),
+                        "المحل_والفروقات.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_shop_var"
+                    )
+                else:
+                    st.info("لم يتم رفع ملفات للمحل بعد.")
+
+            with tab_both:
+                frames = [f for f in [df_wh_var, df_shop_var] if not f.empty]
+                if frames:
+                    df_combined_var = pd.concat(frames, ignore_index=True)
+                    st.dataframe(df_combined_var, use_container_width=True, hide_index=True)
+
+                    sheets_all = {"الكل_المخزن_والمحل": df_combined_var}
+                    if not df_wh_var.empty:
+                        sheets_all["المخزن_الكل"] = df_wh_var
+                        sheets_all["المخزن_عجز"] = df_wh_var[df_wh_var["كمية الفقد (العجز)"] > 0]
+                        sheets_all["المخزن_زيادة"] = df_wh_var[df_wh_var["كمية الزيادة"] > 0]
+                    if not df_shop_var.empty:
+                        sheets_all["المحل_الكل"] = df_shop_var
+                        sheets_all["المحل_عجز"] = df_shop_var[df_shop_var["كمية الفقد (العجز)"] > 0]
+                        sheets_all["المحل_زيادة"] = df_shop_var[df_shop_var["كمية الزيادة"] > 0]
+
+                    st.download_button(
+                        "📥 تحميل تقرير الفروقات المدمج (Excel متعدد الشيتات)",
+                        convert_multi_sheets_to_excel(sheets_all),
+                        "تقرير_الفروقات_المخزن_والمحل.xlsx",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key="dl_both_var"
+                    )
+                else:
+                    st.info("ارفع ملفات المخزن أو المحل أولاً.")
+        except Exception as e:
+            st.error(f"حدث خطأ أثناء قراءة ملفات الفروقات: {e}")
+    else:
+        st.info("👈 ارفع ملفات الإكسيل الخاصة بالمخزن و/أو المحل لبدء تحليل الفروقات.")
+
+# ---------------------------------------------------------
+# 5. تقرير ومجموعات جرد الأسبوع
 # ---------------------------------------------------------
 else:
     st.subheader("✅ جدول ومجموعات جرد الأسبوع (متابعة محمد قطان)")
