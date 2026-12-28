@@ -36,6 +36,11 @@ main_mode = st.sidebar.radio(
     ]
 )
 
+KNOWN_COL_TOKENS = (
+    "code", "barcode", "detail", "systemqty", "actualqty", "difference", "date",
+    "صنف", "دفتري", "مجرود", "فعلي", "فرق", "كود", "باركود", "ملاحظ"
+)
+
 def clean_code(val):
     if pd.isna(val):
         return ""
@@ -90,28 +95,46 @@ def read_sheet_bytes(file_name: str, file_bytes: bytes):
     bio = io.BytesIO(file_bytes)
     name = file_name.lower()
     if name.endswith(".csv"):
-        raw = pd.read_csv(bio, encoding="utf-8-sig", header=None, dtype=str)
-    else:
-        xls = pd.ExcelFile(bio)
+        df = pd.read_csv(bio, encoding="utf-8-sig", dtype=str)
+        df = df.dropna(how="all").reset_index(drop=True)
+        cols_lower = " ".join(str(c).strip().lower() for c in df.columns)
+        if not df.empty and any(tok in cols_lower for tok in KNOWN_COL_TOKENS):
+            df.columns = [str(c).strip() if str(c).strip() else f"عمود_{i+1}" for i, c in enumerate(df.columns)]
+            return df
         bio.seek(0)
-        raw = pd.read_excel(bio, sheet_name=xls.sheet_names[0], header=None, dtype=str)
-    raw = raw.dropna(how="all").reset_index(drop=True)
+        raw = pd.read_csv(bio, encoding="utf-8-sig", header=None, dtype=str).dropna(how="all").reset_index(drop=True)
+        if raw.empty:
+            return pd.DataFrame()
+        raw.columns = [str(x).strip() if pd.notna(x) and str(x).strip() else f"عمود_{i+1}" for i, x in enumerate(raw.iloc[0])]
+        return raw.iloc[1:].dropna(how="all").reset_index(drop=True)
+
+    xls = pd.ExcelFile(bio)
+    bio.seek(0)
+    raw = pd.read_excel(bio, sheet_name=xls.sheet_names[0], header=None, dtype=str).dropna(how="all").reset_index(drop=True)
     if raw.empty:
         return pd.DataFrame()
-    headers = [
-        str(x).strip() if pd.notna(x) and str(x).strip() != "" else f"عمود_{i+1}"
-        for i, x in enumerate(raw.iloc[0])
-    ]
+    headers = [str(x).strip() if pd.notna(x) and str(x).strip() != "" else f"عمود_{i+1}" for i, x in enumerate(raw.iloc[0])]
     df = raw.iloc[1:].copy()
     df.columns = headers
     return df.dropna(how="all").reset_index(drop=True)
 
+def find_col(df, candidates):
+    lower_map = {str(c).strip().lower(): c for c in df.columns}
+    for cand in candidates:
+        c_low = cand.lower()
+        if c_low in lower_map:
+            return lower_map[c_low]
+    for cand in candidates:
+        c_low = cand.lower()
+        match = next((orig for low, orig in lower_map.items() if c_low in low), None)
+        if match:
+            return match
+    return None
+
 def find_detail_column(df):
-    for key in ["اسم الصنف", "الصنف", "البيان", "الوصف", "اسم المنتج", "المنتج"]:
-        col = next((c for c in df.columns if key in c), None)
-        if col:
-            return col
-    # احتياط: اختيار العمود الأكثر احتواءً على نصوص غير رقمية
+    col = find_col(df, ["detail", "اسم الصنف", "الصنف", "البيان", "الوصف", "اسم المنتج", "المنتج"])
+    if col:
+        return col
     best_col, best_score = df.columns[0], -1
     for c in df.columns:
         sample = df[c].dropna().astype(str).head(50)
@@ -127,50 +150,51 @@ def load_counted_files(files, location_label):
         if df.empty:
             continue
         detail_col = find_detail_column(df)
-        book_col = next((c for c in df.columns if "دفتري" in c), None)
-        act_col = next((c for c in df.columns if "مجرود" in c or "فعلي" in c), None)
-        code_col = next((c for c in df.columns if c.lower() in ["كود", "الكود", "barcode", "الباركود"]), None)
-        prefix_col = next((c for c in df.columns if "رمز" in c and "صنف" in c), None)
+        code_col = find_col(df, ["code", "رمز الصنف"])
+        barcode_col = find_col(df, ["barcode", "الباركود", "الكود", "كود"])
+        book_col = find_col(df, ["systemqty", "دفتري", "الكمية الدفترية", "كمية الدفتريه", "النظام"])
+        act_col = find_col(df, ["actualqty", "مجرود", "فعلي", "الكمية المجرودة", "الفعلي"])
+        diff_col = find_col(df, ["difference", "فرق", "فرق الجرد"])
+        date_col = find_col(df, ["date", "التاريخ"])
 
         raw_detail = df[detail_col].fillna("").astype(str).str.strip()
-        prefix_series = (
-            df[prefix_col].apply(clean_code)
-            if prefix_col
-            else raw_detail.apply(extract_prefix_code)
-        )
-        barcode_series = df[code_col].apply(clean_code) if code_col else pd.Series([""] * len(df), index=df.index)
+        code_series = df[code_col].apply(clean_code) if code_col else pd.Series([""] * len(df), index=df.index)
+        prefix_series = [
+            c if c else extract_prefix_code(d)
+            for c, d in zip(code_series, raw_detail)
+        ]
+        barcode_series = df[barcode_col].apply(clean_code) if barcode_col else pd.Series([""] * len(df), index=df.index)
 
-        # لو عمود الصنف عبارة عن كود فقط أو فاضي، نحاول استخراج اسم من باقي الأعمدة النصية
-        def fallback_name(idx, cur_detail, cur_key):
-            s = cur_detail.strip()
-            if s and s.lower() not in ["nan", "none", "null"] and not re.fullmatch(r"[\d\s\-_.]+", s):
-                return s
-            for c in df.columns:
-                if c in [code_col, prefix_col, book_col, act_col]:
-                    continue
-                val = str(df.loc[idx, c] or "").strip()
-                if val and val.lower() not in ["nan", "none", "null"] and re.search(r"[أ-يA-Za-z]", val):
-                    return val
-            return s if (s and s != cur_key) else ""
+        if book_col:
+            book_series = df[book_col].apply(parse_number)
+        else:
+            book_series = pd.Series([0.0] * len(df), index=df.index)
 
-        names = [fallback_name(idx, raw_detail.loc[idx], prefix_series.loc[idx]) for idx in df.index]
+        if act_col:
+            act_series = df[act_col].apply(parse_number)
+        elif diff_col:
+            diff_vals = df[diff_col].apply(parse_number)
+            act_series = (book_series - diff_vals).apply(parse_number)
+        else:
+            act_series = pd.Series([0.0] * len(df), index=df.index)
 
         out = pd.DataFrame()
-        out["الصنف"] = names
+        out["الصنف"] = raw_detail
         out["رمز الصنف"] = prefix_series
         out["الباركود"] = barcode_series
         out["المفتاح"] = [
-            p if p else (b if b else clean_code(raw_detail.loc[idx]))
-            for idx, (p, b) in enumerate(zip(prefix_series, barcode_series))
+            p if p else (b if b else clean_code(d))
+            for p, b, d in zip(prefix_series, barcode_series, raw_detail)
         ]
-        out["الكمية الدفترية"] = df[book_col].apply(parse_number) if book_col else 0.0
-        out["الكمية المجرودة"] = df[act_col].apply(parse_number) if act_col else 0.0
+        out["الكمية الدفترية"] = book_series
+        out["الكمية المجرودة"] = act_series
+        out["التاريخ"] = df[date_col].fillna("").astype(str).str.strip() if date_col else ""
         out["الجهة"] = location_label
         out["الملف"] = f.name
         out = out[out["المفتاح"] != ""].copy()
         frames.append(out)
     if not frames:
-        return pd.DataFrame(columns=["المفتاح", "رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الجهة", "الملف"])
+        return pd.DataFrame(columns=["المفتاح", "رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "التاريخ", "الجهة", "الملف"])
     return pd.concat(frames, ignore_index=True)
 
 def agg_counted(raw_df):
@@ -201,13 +225,19 @@ def load_uncounted_files(files, location_label):
         if df.empty:
             continue
         detail_col = find_detail_column(df)
-        book_col = df.columns[1] if len(df.columns) > 1 else None
-        act_col = next((c for c in df.columns if "مجرود" in c), None)
-        note_col = next((c for c in df.columns if "ملاحظ" in c), None)
+        code_col = find_col(df, ["code", "رمز الصنف"])
+        barcode_col = find_col(df, ["barcode", "الباركود", "الكود", "كود"])
+        book_col = find_col(df, ["systemqty", "دفتري", "الكمية الدفترية"]) or (df.columns[1] if len(df.columns) > 1 else None)
+        act_col = find_col(df, ["actualqty", "مجرود", "فعلي"])
+        note_col = find_col(df, ["ملاحظ", "date", "التاريخ"])
 
         out = pd.DataFrame()
         out["الجهة"] = location_label
-        out["رمز الصنف"] = df[detail_col].apply(extract_prefix_code)
+        out["رمز الصنف"] = [
+            clean_code(df.loc[i, code_col]) if code_col and clean_code(df.loc[i, code_col]) else extract_prefix_code(df.loc[i, detail_col])
+            for i in df.index
+        ]
+        out["الباركود"] = df[barcode_col].apply(clean_code) if barcode_col else ""
         out["الصنف"] = df[detail_col].fillna("").astype(str).str.strip()
         out["الكمية المرجعية"] = df[book_col].apply(parse_number) if book_col else 0.0
         out["الكمية المجرودة"] = df[act_col].apply(parse_number) if act_col else 0.0
@@ -216,7 +246,7 @@ def load_uncounted_files(files, location_label):
         out = out[(out["الصنف"] != "") & (out["رمز الصنف"] != "")].copy()
         frames.append(out)
     if not frames:
-        return pd.DataFrame(columns=["الجهة", "رمز الصنف", "الصنف", "الكمية المرجعية", "الكمية المجرودة", "ملاحظات", "الملف"])
+        return pd.DataFrame(columns=["الجهة", "رمز الصنف", "الباركود", "الصنف", "الكمية المرجعية", "الكمية المجرودة", "ملاحظات", "الملف"])
     return pd.concat(frames, ignore_index=True)
 
 def convert_multi_sheets_to_excel(sheets_dict):
@@ -237,7 +267,7 @@ def render_table(df):
 # ---------------------------------------------------------
 if main_mode == "📋 تقارير الجرد السنوي المدمجة":
     st.subheader("📋 تقارير الجرد السنوي المدمجة (المحل + المخزن + غير المجرودة)")
-    st.caption("المطابقة بالرمز الأول قبل أول شرطة | جمع الدفتري والفعلي | الفرق = الدفتري - الفعلي (موجب = فقد، سالب = زيادة)")
+    st.caption("يدعم قوالب CSV الجديدة (Code/SystemQty/ActualQty) وشيتات Excel القديمة | الفرق = الدفتري - الفعلي")
 
     tab_up1, tab_up2, tab_up3 = st.tabs([
         "🏪 شيتات المحل والمخزن",
