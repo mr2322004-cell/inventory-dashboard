@@ -60,6 +60,22 @@ def first_non_empty(series):
                 return s
     return ""
 
+def latest_book_value(group_df):
+    """يرجع أحدث كمية دفترية بدون جمعها (حسب التاريخ إن وجد، وإلا آخر سطر)."""
+    if group_df.empty:
+        return 0.0
+    work = group_df.copy()
+    if "التاريخ" in work.columns and work["التاريخ"].astype(str).str.strip().ne("").any():
+        parsed_dt = pd.to_datetime(work["التاريخ"], errors="coerce")
+        work["_dt"] = parsed_dt
+        work = work.sort_values(by=["_dt"], ascending=True, na_position="first")
+    vals = work["الكمية الدفترية"].tolist()
+    for v in reversed(vals):
+        num = parse_number(v)
+        if num != 0.0 or v == 0.0:
+            return num
+    return 0.0
+
 def extract_prefix_code(detail):
     if pd.isna(detail):
         return ""
@@ -201,16 +217,18 @@ def agg_counted(raw_df):
     cols = ["رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "عدد السطور", "الحالة"]
     if raw_df.empty:
         return pd.DataFrame(columns=cols)
-    agg = raw_df.groupby("المفتاح", as_index=False).agg({
-        "رمز الصنف": first_non_empty,
-        "الباركود": first_non_empty,
-        "الصنف": first_non_empty,
-        "الكمية الدفترية": "sum",
-        "الكمية المجرودة": "sum",
-        "الملف": "count",
-    })
-    agg = agg.rename(columns={"الملف": "عدد السطور"})
-    agg["رمز الصنف"] = agg.apply(lambda r: r["رمز الصنف"] if r["رمز الصنف"] else r["المفتاح"], axis=1)
+
+    records = []
+    for key, grp in raw_df.groupby("المفتاح", sort=False):
+        records.append({
+            "رمز الصنف": first_non_empty(grp["رمز الصنف"]) or key,
+            "الباركود": first_non_empty(grp["الباركود"]),
+            "الصنف": first_non_empty(grp["الصنف"]),
+            "الكمية الدفترية": latest_book_value(grp),
+            "الكمية المجرودة": parse_number(grp["الكمية المجرودة"].sum()),
+            "عدد السطور": int(len(grp)),
+        })
+    agg = pd.DataFrame(records)
     agg["الفرق (دفتري - فعلي)"] = (agg["الكمية الدفترية"] - agg["الكمية المجرودة"]).apply(parse_number)
     agg["الحالة"] = agg["الفرق (دفتري - فعلي)"].apply(
         lambda x: "فقد (عجز)" if x > 0 else ("زيادة" if x < 0 else "مظبوط")
@@ -267,7 +285,7 @@ def render_table(df):
 # ---------------------------------------------------------
 if main_mode == "📋 تقارير الجرد السنوي المدمجة":
     st.subheader("📋 تقارير الجرد السنوي المدمجة (المحل + المخزن + غير المجرودة)")
-    st.caption("يدعم قوالب CSV الجديدة (Code/SystemQty/ActualQty) وشيتات Excel القديمة | الفرق = الدفتري - الفعلي")
+    st.caption("المجرود يُجمع + الدفترية لا تُجمع (أحدث قيمة لكل جهة) | الفرق = الدفتري - الفعلي")
 
     tab_up1, tab_up2, tab_up3 = st.tabs([
         "🏪 شيتات المحل والمخزن",
