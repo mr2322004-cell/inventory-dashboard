@@ -14,8 +14,8 @@ st.set_page_config(
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap');
-html, body, [class*="css"] {font-family: 'Cairo', sans-serif; direction: rtl;}
-.stApp {background: #0b1120; color: #e5e7eb;}
+body, .stApp, .stMarkdown {font-family: 'Cairo', sans-serif;}
+.stApp {background: #0b1120; color: #e5e7eb; direction: rtl;}
 [data-testid="stMetric"] {
     background: #151f32;
     padding: 16px;
@@ -164,8 +164,9 @@ def find_detail_column(df):
             best_score, best_col = score, c
     return best_col
 
-def load_groups_map(group_file):
-    df = read_sheet_bytes(group_file.name, group_file.getvalue())
+@st.cache_data(show_spinner=False)
+def load_groups_map_cached(file_name: str, file_bytes: bytes):
+    df = read_sheet_bytes(file_name, file_bytes)
     if df.empty:
         return {}
     code_col = find_col(df, ["الكود", "كود صنف", "رمز الصنف", "code", "كود"]) or df.columns[0]
@@ -523,11 +524,11 @@ elif main_mode == "⚖️ جرد ومقارنة الفوارق":
         st.info("👈 ارفع شيت الفوارق الرئيسي في الخانة الأولى، وشيتات تقارير الأسبوع في الخانة الثانية.")
 
 # ---------------------------------------------------------
-# 5. كميات الأسبوع (حسب المجموعة)
+# 5. كميات الأسبوع (حسب المجموعة) — مبسّط: صنف + مجموعة + فرق + مجموع المجموعة
 # ---------------------------------------------------------
 else:
-    st.subheader("📦 كميات الأسبوع (مطابقة المجموعات مع شيت الفوارق)")
-    st.caption("ارفع شيت المجموعات (الكود / الوصف / وصف المجموعة) وشيت الفوارق لربط كل صنف بمجموعته وعرض مجموع الفرق بجوار الفرق.")
+    st.subheader("📦 كميات الأسبوع (الصنف والمجموعة حسب شيت المجموعات)")
+    st.caption("مطابقة الكود مع شيت المجموعات لاستخراج المجموعة، وعرض الصنف والفرق ومجموع الفرق للمجموعة.")
 
     c_grp, c_diff = st.columns(2)
     with c_grp:
@@ -536,7 +537,7 @@ else:
         diff_files = st.file_uploader("📄 شيتات الفوارق / الأسبوع (متعدد):", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="wk_diff_files")
 
     if group_file and diff_files:
-        code_to_group = load_groups_map(group_file)
+        code_to_group = load_groups_map_cached(group_file.name, group_file.getvalue())
         raw_df = load_counted_files(diff_files, "كميات الأسبوع")
 
         if raw_df.empty:
@@ -544,31 +545,29 @@ else:
         else:
             raw_df["المجموعة"] = raw_df["كود صنف"].map(code_to_group).fillna("غير مصنف")
 
-            # تجميع على مستوى الصنف مع الحفاظ على اسم الصنف والفرق
             items_rows = []
             for key, grp in raw_df.groupby("المفتاح", sort=False):
-                book_v = latest_book_value(grp)
-                act_v = parse_number(grp["الكمية المجرودة"].sum())
-                diff_v = parse_number(grp["الكمية الدفترية"].sum() - act_v) if "إجمالي الدفتري" in grp.columns or len(grp) == 1 else parse_number(grp["الفرق (دفتري - فعلي)"].sum())
-                if "الفرق (دفتري - فعلي)" not in grp.columns or grp["الفرق (دفتري - فعلي)"].isna().all():
+                if "الفرق (دفتري - فعلي)" in grp.columns and not grp["الفرق (دفتري - فعلي)"].isna().all():
+                    diff_v = parse_number(grp["الفرق (دفتري - فعلي)"].sum())
+                else:
+                    book_v = latest_book_value(grp)
+                    act_v = parse_number(grp["الكمية المجرودة"].sum())
                     diff_v = parse_number(book_v - act_v)
-                grp_name = first_non_empty(grp["المجموعة"]) or "غير مصنف"
+
                 items_rows.append({
                     "كود صنف": first_non_empty(grp["كود صنف"]) or key,
                     "الصنف": first_non_empty(grp["الصنف"]),
-                    "المجموعة": grp_name,
-                    "الكمية الدفترية": smart_num_for_excel(book_v),
-                    "الكمية المجرودة": smart_num_for_excel(act_v),
-                    "الفرق (دفتري - فعلي)": smart_num_for_excel(diff_v),
-                    "الحالة": "فقد" if diff_v > 0 else ("زيادة" if diff_v < 0 else "مظبوط"),
+                    "المجموعة": first_non_empty(grp["المجموعة"]) or "غير مصنف",
+                    "الفرق": smart_num_for_excel(diff_v),
                 })
+
             items_df = pd.DataFrame(items_rows)
 
             group_summary = (
                 items_df.groupby("المجموعة", as_index=False)
                 .agg(
                     عدد_الأصناف=("كود صنف", "count"),
-                    مجموع_الفرق=("الفرق (دفتري - فعلي)", "sum"),
+                    مجموع_الفرق=("الفرق", "sum"),
                 )
                 .sort_values(by="مجموع_الفرق", ascending=False)
                 .reset_index(drop=True)
@@ -577,23 +576,20 @@ else:
             grp_total_map = dict(zip(group_summary["المجموعة"], group_summary["مجموع_الفرق"]))
 
             items_df["مجموع الفرق للمجموعة"] = items_df["المجموعة"].map(grp_total_map).apply(smart_num_for_excel)
-            items_df = items_df[[
-                "كود صنف", "الصنف", "المجموعة",
-                "الكمية الدفترية", "الكمية المجرودة",
-                "الفرق (دفتري - فعلي)", "مجموع الفرق للمجموعة", "الحالة"
-            ]].sort_values(by=["مجموع الفرق للمجموعة", "الفرق (دفتري - فعلي)"], ascending=[False, False]).reset_index(drop=True)
+            items_df = items_df[
+                ["كود صنف", "الصنف", "المجموعة", "الفرق", "مجموع الفرق للمجموعة"]
+            ].sort_values(by=["مجموع الفرق للمجموعة", "الفرق"], ascending=[False, False]).reset_index(drop=True)
 
             matched_count = int((items_df["المجموعة"] != "غير مصنف").sum())
-            m1, m2, m3, m4 = st.columns(4)
+            m1, m2, m3 = st.columns(3)
             m1.metric("عدد الأصناف", f"{len(items_df):,}")
             m2.metric("مطابق مع المجموعات", f"{matched_count:,}")
-            m3.metric("عدد المجموعات", f"{len(group_summary):,}")
-            m4.metric("إجمالي الفرق", fmt_num(items_df["الفرق (دفتري - فعلي)"].sum()))
+            m3.metric("إجمالي الفرق", fmt_num(items_df["الفرق"].sum()))
 
             selected_group = st.selectbox("فلترة حسب المجموعة:", ["الكل"] + group_summary["المجموعة"].tolist())
             view_df = items_df if selected_group == "الكل" else items_df[items_df["المجموعة"] == selected_group]
 
-            t_items, t_groups = st.tabs(["📋 الأصناف مع مجموع المجموعة", "🗂️ ملخص المجموعات"])
+            t_items, t_groups = st.tabs(["📋 الصنف والمجموعة", "🗂️ ملخص المجموعات"])
             with t_items:
                 render_table(view_df)
             with t_groups:
@@ -602,7 +598,7 @@ else:
             st.download_button(
                 "📥 تحميل تقرير كميات الأسبوع (Excel)",
                 convert_multi_sheets_to_excel({
-                    "الأصناف_والمجموعات": items_df,
+                    "الصنف_والمجموعة": items_df,
                     "ملخص_المجموعات": group_summary,
                 }),
                 "تقرير_كميات_الأسبوع_حسب_المجموعة.xlsx",
