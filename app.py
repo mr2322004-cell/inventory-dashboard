@@ -2,6 +2,8 @@ import io
 import re
 import pandas as pd
 import streamlit as st
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 st.set_page_config(
     page_title="متابعة محمد قطان - نظام إدارة المخازن والجرد الذكي",
@@ -24,7 +26,7 @@ html, body, [class*="css"] {font-family: 'Cairo', sans-serif; direction: rtl;}
 """, unsafe_allow_html=True)
 
 st.title("📦 متابعة محمد قطان - نظام إدارة المخازن والجرد الذكي")
-st.caption("تقارير الجرد السنوي المدمجة + معادلة الجرد اليومي المدمج + ملفات الفروقات + تقرير الفوارق الرئيسي")
+st.caption("تقارير الجرد السنوي المدمجة + معادلة الجرد اليومي المدمج + ملفات الفروقات + تقرير الفوارق الرئيسي + كميات الأسبوع")
 
 main_mode = st.sidebar.radio(
     "📂 الأقسام الرئيسية:",
@@ -33,12 +35,13 @@ main_mode = st.sidebar.radio(
         "🧮 معادلة الجرد اليومي المدمج",
         "📊 ملفات الفروقات (المخزن والمحل)",
         "⚖️ جرد ومقارنة الفوارق",
+        "📦 كميات الأسبوع (حسب المجموعة)",
     ]
 )
 
 KNOWN_COL_TOKENS = (
     "code", "barcode", "detail", "systemqty", "actualqty", "difference", "date",
-    "صنف", "دفتري", "مجرود", "فعلي", "فرق", "كود", "باركود", "ملاحظ"
+    "صنف", "دفتري", "مجرود", "فعلي", "فرق", "كود", "باركود", "ملاحظ", "وصف", "مجموعة"
 )
 
 def clean_code(val):
@@ -60,32 +63,6 @@ def first_non_empty(series):
                 return s
     return ""
 
-def latest_book_value(group_df):
-    """يرجع أحدث كمية دفترية بدون جمعها (حسب التاريخ إن وجد، وإلا آخر سطر)."""
-    if group_df.empty:
-        return 0.0
-    work = group_df.copy()
-    if "التاريخ" in work.columns and work["التاريخ"].astype(str).str.strip().ne("").any():
-        parsed_dt = pd.to_datetime(work["التاريخ"], errors="coerce")
-        work["_dt"] = parsed_dt
-        work = work.sort_values(by=["_dt"], ascending=True, na_position="first")
-    vals = work["الكمية الدفترية"].tolist()
-    for v in reversed(vals):
-        num = parse_number(v)
-        if num != 0.0 or v == 0.0:
-            return num
-    return 0.0
-
-def extract_prefix_code(detail):
-    if pd.isna(detail):
-        return ""
-    s = str(detail).strip()
-    if " - " in s:
-        s = s.split(" - ", 1)[0].strip()
-    elif "-" in s:
-        s = s.split("-", 1)[0].strip()
-    return clean_code(s)
-
 def parse_number(val, tol=1e-4):
     if pd.isna(val):
         return 0.0
@@ -102,17 +79,45 @@ def parse_number(val, tol=1e-4):
     except Exception:
         return 0.0
 
+def smart_num_for_excel(val):
+    num = parse_number(val)
+    if float(num).is_integer():
+        return int(round(num))
+    return num
+
 def fmt_num(val):
     v = parse_number(val)
     return f"{int(v):,}" if float(v).is_integer() else f"{v:,.2f}"
+
+def latest_book_value(group_df):
+    if group_df.empty:
+        return 0.0
+    work = group_df.copy()
+    if "التاريخ" in work.columns and work["التاريخ"].astype(str).str.strip().ne("").any():
+        work["_dt"] = pd.to_datetime(work["التاريخ"], errors="coerce")
+        work = work.sort_values(by=["_dt"], ascending=True, na_position="first")
+    for v in reversed(work["الكمية الدفترية"].tolist()):
+        num = parse_number(v)
+        if num != 0.0 or v == 0.0:
+            return num
+    return 0.0
+
+def extract_prefix_code(detail):
+    if pd.isna(detail):
+        return ""
+    s = str(detail).strip()
+    if " - " in s:
+        s = s.split(" - ", 1)[0].strip()
+    elif "-" in s:
+        s = s.split("-", 1)[0].strip()
+    return clean_code(s)
 
 @st.cache_data(show_spinner=False)
 def read_sheet_bytes(file_name: str, file_bytes: bytes):
     bio = io.BytesIO(file_bytes)
     name = file_name.lower()
     if name.endswith(".csv"):
-        df = pd.read_csv(bio, encoding="utf-8-sig", dtype=str)
-        df = df.dropna(how="all").reset_index(drop=True)
+        df = pd.read_csv(bio, encoding="utf-8-sig", dtype=str).dropna(how="all").reset_index(drop=True)
         cols_lower = " ".join(str(c).strip().lower() for c in df.columns)
         if not df.empty and any(tok in cols_lower for tok in KNOWN_COL_TOKENS):
             df.columns = [str(c).strip() if str(c).strip() else f"عمود_{i+1}" for i, c in enumerate(df.columns)]
@@ -148,7 +153,7 @@ def find_col(df, candidates):
     return None
 
 def find_detail_column(df):
-    col = find_col(df, ["detail", "اسم الصنف", "الصنف", "البيان", "الوصف", "اسم المنتج", "المنتج"])
+    col = find_col(df, ["detail", "اسم الصنف", "الصنف", "الوصف", "البيان", "اسم المنتج", "المنتج"])
     if col:
         return col
     best_col, best_score = df.columns[0], -1
@@ -159,6 +164,20 @@ def find_detail_column(df):
             best_score, best_col = score, c
     return best_col
 
+def load_groups_map(group_file):
+    df = read_sheet_bytes(group_file.name, group_file.getvalue())
+    if df.empty:
+        return {}
+    code_col = find_col(df, ["الكود", "كود صنف", "رمز الصنف", "code", "كود"]) or df.columns[0]
+    grp_col = find_col(df, ["وصف المجموعة", "المجموعة", "group"]) or df.columns[-1]
+    codes = df[code_col].apply(clean_code)
+    groups = df[grp_col].fillna("غير مصنف").astype(str).str.strip()
+    mapping = {}
+    for c, g in zip(codes, groups):
+        if c and c not in mapping:
+            mapping[c] = g if g else "غير مصنف"
+    return mapping
+
 def load_counted_files(files, location_label):
     frames = []
     for f in files or []:
@@ -166,74 +185,64 @@ def load_counted_files(files, location_label):
         if df.empty:
             continue
         detail_col = find_detail_column(df)
-        code_col = find_col(df, ["code", "رمز الصنف"])
-        barcode_col = find_col(df, ["barcode", "الباركود", "الكود", "كود"])
-        book_col = find_col(df, ["systemqty", "دفتري", "الكمية الدفترية", "كمية الدفتريه", "النظام"])
-        act_col = find_col(df, ["actualqty", "مجرود", "فعلي", "الكمية المجرودة", "الفعلي"])
-        diff_col = find_col(df, ["difference", "فرق", "فرق الجرد"])
+        code_col = find_col(df, ["code", "كود صنف", "رمز الصنف", "الكود"])
+        barcode_col = find_col(df, ["barcode", "الباركود", "كود"])
+        book_col = find_col(df, ["systemqty", "إجمالي الدفتري", "دفتري", "الكمية الدفترية", "كمية الدفتريه", "النظام"])
+        act_col = find_col(df, ["actualqty", "إجمالي الفعلي", "مجرود", "فعلي", "الكمية المجرودة", "الفعلي"])
+        diff_col = find_col(df, ["difference", "الفرق (دفتري - فعلي)", "فرق", "فرق الجرد"])
         date_col = find_col(df, ["date", "التاريخ"])
 
         raw_detail = df[detail_col].fillna("").astype(str).str.strip()
         code_series = df[code_col].apply(clean_code) if code_col else pd.Series([""] * len(df), index=df.index)
-        prefix_series = [
-            c if c else extract_prefix_code(d)
-            for c, d in zip(code_series, raw_detail)
-        ]
+        prefix_series = [c if c else extract_prefix_code(d) for c, d in zip(code_series, raw_detail)]
         barcode_series = df[barcode_col].apply(clean_code) if barcode_col else pd.Series([""] * len(df), index=df.index)
 
-        if book_col:
-            book_series = df[book_col].apply(parse_number)
-        else:
-            book_series = pd.Series([0.0] * len(df), index=df.index)
-
+        book_series = df[book_col].apply(parse_number) if book_col else pd.Series([0.0] * len(df), index=df.index)
         if act_col:
             act_series = df[act_col].apply(parse_number)
         elif diff_col:
-            diff_vals = df[diff_col].apply(parse_number)
-            act_series = (book_series - diff_vals).apply(parse_number)
+            act_series = (book_series - df[diff_col].apply(parse_number)).apply(parse_number)
         else:
             act_series = pd.Series([0.0] * len(df), index=df.index)
 
+        diff_series = df[diff_col].apply(parse_number) if diff_col else (book_series - act_series).apply(parse_number)
+
         out = pd.DataFrame()
         out["الصنف"] = raw_detail
-        out["رمز الصنف"] = prefix_series
+        out["كود صنف"] = prefix_series
         out["الباركود"] = barcode_series
-        out["المفتاح"] = [
-            p if p else (b if b else clean_code(d))
-            for p, b, d in zip(prefix_series, barcode_series, raw_detail)
-        ]
+        out["المفتاح"] = [p if p else (b if b else clean_code(d)) for p, b, d in zip(prefix_series, barcode_series, raw_detail)]
         out["الكمية الدفترية"] = book_series
         out["الكمية المجرودة"] = act_series
+        out["الفرق (دفتري - فعلي)"] = diff_series
         out["التاريخ"] = df[date_col].fillna("").astype(str).str.strip() if date_col else ""
         out["الجهة"] = location_label
         out["الملف"] = f.name
         out = out[out["المفتاح"] != ""].copy()
         frames.append(out)
     if not frames:
-        return pd.DataFrame(columns=["المفتاح", "رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "التاريخ", "الجهة", "الملف"])
+        return pd.DataFrame(columns=["المفتاح", "كود صنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "التاريخ", "الجهة", "الملف"])
     return pd.concat(frames, ignore_index=True)
 
 def agg_counted(raw_df):
-    cols = ["رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "عدد السطور", "الحالة"]
+    cols = ["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة"]
     if raw_df.empty:
         return pd.DataFrame(columns=cols)
 
     records = []
     for key, grp in raw_df.groupby("المفتاح", sort=False):
+        book_v = latest_book_value(grp)
+        act_v = parse_number(grp["الكمية المجرودة"].sum())
+        diff_v = parse_number(book_v - act_v)
         records.append({
-            "رمز الصنف": first_non_empty(grp["رمز الصنف"]) or key,
-            "الباركود": first_non_empty(grp["الباركود"]),
+            "كود صنف": first_non_empty(grp["كود صنف"]) or key,
             "الصنف": first_non_empty(grp["الصنف"]),
-            "الكمية الدفترية": latest_book_value(grp),
-            "الكمية المجرودة": parse_number(grp["الكمية المجرودة"].sum()),
-            "عدد السطور": int(len(grp)),
+            "الكمية الدفترية": smart_num_for_excel(book_v),
+            "الكمية المجرودة": smart_num_for_excel(act_v),
+            "الفرق (دفتري - فعلي)": smart_num_for_excel(diff_v),
+            "الحالة": "فقد" if diff_v > 0 else ("زيادة" if diff_v < 0 else "مظبوط"),
         })
-    agg = pd.DataFrame(records)
-    agg["الفرق (دفتري - فعلي)"] = (agg["الكمية الدفترية"] - agg["الكمية المجرودة"]).apply(parse_number)
-    agg["الحالة"] = agg["الفرق (دفتري - فعلي)"].apply(
-        lambda x: "فقد (عجز)" if x > 0 else ("زيادة" if x < 0 else "مظبوط")
-    )
-    agg = agg[cols]
+    agg = pd.DataFrame(records)[cols]
     return agg.sort_values(by="الفرق (دفتري - فعلي)", ascending=False).reset_index(drop=True)
 
 def load_uncounted_files(files, location_label):
@@ -243,35 +252,77 @@ def load_uncounted_files(files, location_label):
         if df.empty:
             continue
         detail_col = find_detail_column(df)
-        code_col = find_col(df, ["code", "رمز الصنف"])
-        barcode_col = find_col(df, ["barcode", "الباركود", "الكود", "كود"])
+        code_col = find_col(df, ["code", "كود صنف", "رمز الصنف"])
         book_col = find_col(df, ["systemqty", "دفتري", "الكمية الدفترية"]) or (df.columns[1] if len(df.columns) > 1 else None)
         act_col = find_col(df, ["actualqty", "مجرود", "فعلي"])
         note_col = find_col(df, ["ملاحظ", "date", "التاريخ"])
 
         out = pd.DataFrame()
-        out["الجهة"] = location_label
-        out["رمز الصنف"] = [
+        out["كود صنف"] = [
             clean_code(df.loc[i, code_col]) if code_col and clean_code(df.loc[i, code_col]) else extract_prefix_code(df.loc[i, detail_col])
             for i in df.index
         ]
-        out["الباركود"] = df[barcode_col].apply(clean_code) if barcode_col else ""
         out["الصنف"] = df[detail_col].fillna("").astype(str).str.strip()
-        out["الكمية المرجعية"] = df[book_col].apply(parse_number) if book_col else 0.0
-        out["الكمية المجرودة"] = df[act_col].apply(parse_number) if act_col else 0.0
+        out["الكمية الدفترية"] = df[book_col].apply(smart_num_for_excel) if book_col else 0
+        out["الكمية المجرودة"] = df[act_col].apply(smart_num_for_excel) if act_col else 0
+        out["الفرق (دفتري - فعلي)"] = [
+            smart_num_for_excel(parse_number(b) - parse_number(a))
+            for b, a in zip(out["الكمية الدفترية"], out["الكمية المجرودة"])
+        ]
+        out["الحالة"] = "لم يجرد"
         out["ملاحظات"] = df[note_col].fillna("").astype(str).str.strip() if note_col else ""
-        out["الملف"] = f.name
-        out = out[(out["الصنف"] != "") & (out["رمز الصنف"] != "")].copy()
+        out["الجهة"] = location_label
+        out = out[(out["الصنف"] != "") & (out["كود صنف"] != "")].copy()
         frames.append(out)
     if not frames:
-        return pd.DataFrame(columns=["الجهة", "رمز الصنف", "الباركود", "الصنف", "الكمية المرجعية", "الكمية المجرودة", "ملاحظات", "الملف"])
+        return pd.DataFrame(columns=["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة", "ملاحظات", "الجهة"])
     return pd.concat(frames, ignore_index=True)
 
 def convert_multi_sheets_to_excel(sheets_dict):
     output = io.BytesIO()
+    header_fill = PatternFill("solid", fgColor="1E293B")
+    zebra_fill = PatternFill("solid", fgColor="F8FAFC")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10, color="0F172A")
+    thin = Side(border_style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    num_tokens = ("كمية", "دفتري", "مجرود", "فعلي", "فرق", "مجموع", "مرات", "عدد")
+
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for name, df_sheet in sheets_dict.items():
-            df_sheet.to_excel(writer, index=False, sheet_name=str(name)[:31])
+            sheet_name = str(name)[:31]
+            df_sheet.to_excel(writer, index=False, sheet_name=sheet_name)
+            ws = writer.sheets[sheet_name]
+            ws.views.sheetView[0].rightToLeft = True
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = f"A1:{get_column_letter(max(ws.max_column, 1))}{max(ws.max_row, 1)}"
+
+            for c_idx in range(1, ws.max_column + 1):
+                h_cell = ws.cell(row=1, column=c_idx)
+                h_cell.fill = header_fill
+                h_cell.font = header_font
+                h_cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                h_cell.border = border
+                h_text = str(h_cell.value or "").lower()
+                is_num_col = any(tok in h_text for tok in num_tokens)
+
+                max_len = len(str(h_cell.value or ""))
+                for r_idx in range(2, ws.max_row + 1):
+                    cell = ws.cell(row=r_idx, column=c_idx)
+                    cell.font = body_font
+                    cell.border = border
+                    if r_idx % 2 == 1:
+                        cell.fill = zebra_fill
+                    if is_num_col and isinstance(cell.value, (int, float)):
+                        cell.number_format = "#,##0" if isinstance(cell.value, int) else "#,##0.###"
+                        cell.alignment = Alignment(horizontal="right", vertical="center")
+                    else:
+                        cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+                    val_len = len(str(cell.value or ""))
+                    if val_len > max_len:
+                        max_len = val_len
+                ws.column_dimensions[get_column_letter(c_idx)].width = min(max(max_len + 4, 14), 48)
+            ws.row_dimensions[1].height = 26
     return output.getvalue()
 
 def render_table(df):
@@ -285,13 +336,7 @@ def render_table(df):
 # ---------------------------------------------------------
 if main_mode == "📋 تقارير الجرد السنوي المدمجة":
     st.subheader("📋 تقارير الجرد السنوي المدمجة (المحل + المخزن + غير المجرودة)")
-    st.caption("المجرود يُجمع + الدفترية لا تُجمع (أحدث قيمة لكل جهة) | الفرق = الدفتري - الفعلي")
-
-    tab_up1, tab_up2, tab_up3 = st.tabs([
-        "🏪 شيتات المحل والمخزن",
-        "🚫 مواد لم تُجرد (المحل)",
-        "🚫 مواد لم تُجرد (المخزن)",
-    ])
+    tab_up1, tab_up2, tab_up3 = st.tabs(["🏪 شيتات المحل والمخزن", "🚫 مواد لم تُجرد (المحل)", "🚫 مواد لم تُجرد (المخزن)"])
     with tab_up1:
         c1, c2 = st.columns(2)
         shop_files = c1.file_uploader("🏪 ارفع شيتات جرد المحل (متعدد):", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="ann_shop")
@@ -304,69 +349,48 @@ if main_mode == "📋 تقارير الجرد السنوي المدمجة":
     if shop_files or wh_files or un_shop_files or un_wh_files:
         shop_agg = agg_counted(load_counted_files(shop_files, "المحل"))
         wh_agg = agg_counted(load_counted_files(wh_files, "المخزن"))
-
         merged = pd.merge(
-            shop_agg[["رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة"]].rename(
-                columns={"الكمية الدفترية": "دفتري المحل", "الكمية المجرودة": "فعلي المحل"}
-            ),
-            wh_agg[["رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة"]].rename(
-                columns={"الكمية الدفترية": "دفتري المخزن", "الكمية المجرودة": "فعلي المخزن"}
-            ),
-            on="رمز الصنف", how="outer"
+            shop_agg[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة"]].rename(columns={"الكمية الدفترية": "دفتري المحل", "الكمية المجرودة": "فعلي المحل"}),
+            wh_agg[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة"]].rename(columns={"الكمية الدفترية": "دفتري المخزن", "الكمية المجرودة": "فعلي المخزن"}),
+            on="كود صنف", how="outer"
         )
-        merged["الباركود"] = [first_non_empty([a, b]) for a, b in zip(merged["الباركود_x"], merged["الباركود_y"])]
         merged["الصنف"] = [first_non_empty([a, b]) for a, b in zip(merged["الصنف_x"], merged["الصنف_y"])]
         for col in ["دفتري المحل", "فعلي المحل", "دفتري المخزن", "فعلي المخزن"]:
-            merged[col] = merged[col].fillna(0.0).apply(parse_number)
-        merged["إجمالي الدفتري"] = (merged["دفتري المحل"] + merged["دفتري المخزن"]).apply(parse_number)
-        merged["إجمالي الفعلي"] = (merged["فعلي المحل"] + merged["فعلي المخزن"]).apply(parse_number)
-        merged["الفرق (دفتري - فعلي)"] = (merged["إجمالي الدفتري"] - merged["إجمالي الفعلي"]).apply(parse_number)
-        merged["الحالة"] = merged["الفرق (دفتري - فعلي)"].apply(lambda x: "فقد (عجز)" if x > 0 else ("زيادة" if x < 0 else "مظبوط"))
+            merged[col] = merged[col].fillna(0).apply(smart_num_for_excel)
+        merged["الكمية الدفترية"] = [smart_num_for_excel(a + b) for a, b in zip(merged["دفتري المحل"], merged["دفتري المخزن"])]
+        merged["الكمية المجرودة"] = [smart_num_for_excel(a + b) for a, b in zip(merged["فعلي المحل"], merged["فعلي المخزن"])]
+        merged["الفرق (دفتري - فعلي)"] = [smart_num_for_excel(a - b) for a, b in zip(merged["الكمية الدفترية"], merged["الكمية المجرودة"])]
+        merged["الحالة"] = merged["الفرق (دفتري - فعلي)"].apply(lambda x: "فقد" if x > 0 else ("زيادة" if x < 0 else "مظبوط"))
         merged = merged.sort_values(by="الفرق (دفتري - فعلي)", ascending=False).reset_index(drop=True)
 
         un_shop = load_uncounted_files(un_shop_files, "المحل")
         un_wh = load_uncounted_files(un_wh_files, "المخزن")
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي الدفتري (مدمج)", fmt_num(merged["إجمالي الدفتري"].sum()))
-        m2.metric("إجمالي الفعلي (مدمج)", fmt_num(merged["إجمالي الفعلي"].sum()))
+        m1.metric("إجمالي الدفتري (مدمج)", fmt_num(merged["الكمية الدفترية"].sum()))
+        m2.metric("إجمالي الفعلي (مدمج)", fmt_num(merged["الكمية المجرودة"].sum()))
         m3.metric("صافي الفرق (دفتري - فعلي)", fmt_num(merged["الفرق (دفتري - فعلي)"].sum()))
         m4.metric("عدد الأصناف المدمجة", f"{len(merged):,}")
 
-        t_comb, t_shop, t_wh, t_un_s, t_un_w = st.tabs([
-            "⚖️ المدمج (المحل + المخزن)",
-            "🏪 المحل مجمّع",
-            "🏭 المخزن مجمّع",
-            "🚫 غير مجرودة - المحل",
-            "🚫 غير مجرودة - المخزن",
-        ])
+        comb_view = merged[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة", "دفتري المحل", "فعلي المحل", "دفتري المخزن", "فعلي المخزن"]]
+        comb_export = comb_view[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة"]]
 
-        comb_view = merged[[
-            "رمز الصنف", "الصنف", "الباركود",
-            "دفتري المحل", "فعلي المحل", "دفتري المخزن", "فعلي المخزن",
-            "إجمالي الدفتري", "إجمالي الفعلي", "الفرق (دفتري - فعلي)", "الحالة"
-        ]]
-        with t_comb:
-            render_table(comb_view)
-        with t_shop:
-            render_table(shop_agg)
-        with t_wh:
-            render_table(wh_agg)
-        with t_un_s:
-            render_table(un_shop)
-        with t_un_w:
-            render_table(un_wh)
+        t_comb, t_shop, t_wh, t_un_s, t_un_w = st.tabs(["⚖️ المدمج", "🏪 المحل", "🏭 المخزن", "🚫 غير مجرودة - المحل", "🚫 غير مجرودة - المخزن"])
+        with t_comb: render_table(comb_view)
+        with t_shop: render_table(shop_agg)
+        with t_wh: render_table(wh_agg)
+        with t_un_s: render_table(un_shop)
+        with t_un_w: render_table(un_wh)
 
-        sheets = {
-            "المدمج_المحل_والمخزن": comb_view,
-            "المحل_مجمع": shop_agg,
-            "المخزن_مجمع": wh_agg,
-            "غير_مجرودة_المحل": un_shop,
-            "غير_مجرودة_المخزن": un_wh,
-        }
         st.download_button(
             "📥 تحميل تقرير الجرد السنوي المدمج (Excel)",
-            convert_multi_sheets_to_excel(sheets),
+            convert_multi_sheets_to_excel({
+                "المدمج_المحل_والمخزن": comb_export,
+                "المحل_مجمع": shop_agg,
+                "المخزن_مجمع": wh_agg,
+                "غير_مجرودة_المحل": un_shop[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة", "ملاحظات"]],
+                "غير_مجرودة_المخزن": un_wh[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "الحالة", "ملاحظات"]],
+            }),
             "تقرير_الجرد_السنوي_المدمج.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -378,45 +402,27 @@ if main_mode == "📋 تقارير الجرد السنوي المدمجة":
 # ---------------------------------------------------------
 elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج")
-    eq_files = st.file_uploader(
-        "📁 ارفع ملفات الجرد اليومي (يقبل ملف أو أكثر):",
-        type=["csv", "xlsx", "xls"],
-        accept_multiple_files=True,
-        key="eq_files"
-    )
+    eq_files = st.file_uploader("📁 ارفع ملفات الجرد اليومي (يقبل ملف أو أكثر):", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="eq_files")
     if eq_files:
-        raw_eq = load_counted_files(eq_files, "الجرد اليومي")
-        agg_eq = agg_counted(raw_eq)
-
+        agg_eq = agg_counted(load_counted_files(eq_files, "الجرد اليومي"))
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("عدد الأصناف", f"{len(agg_eq):,}")
         c2.metric("إجمالي الدفتري", fmt_num(agg_eq["الكمية الدفترية"].sum()))
         c3.metric("إجمالي المجرود", fmt_num(agg_eq["الكمية المجرودة"].sum()))
         c4.metric("الفرق (دفتري - فعلي)", fmt_num(agg_eq["الفرق (دفتري - فعلي)"].sum()))
 
-        t_all, t_loss, t_gain, t_zero = st.tabs([
-            "📋 الكل",
-            "📉 الفقد (عجز)",
-            "➕ الزيادة",
-            "✅ المظبوط",
-        ])
-        with t_all:
-            render_table(agg_eq)
-        with t_loss:
-            render_table(agg_eq[agg_eq["الفرق (دفتري - فعلي)"] > 0])
-        with t_gain:
-            render_table(agg_eq[agg_eq["الفرق (دفتري - فعلي)"] < 0])
-        with t_zero:
-            render_table(agg_eq[agg_eq["الفرق (دفتري - فعلي)"] == 0])
+        loss_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] > 0]
+        gain_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] < 0]
+        zero_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] == 0]
+        t_all, t_loss, t_gain, t_zero = st.tabs(["📋 الكل", "📉 الفقد", "➕ الزيادة", "✅ المظبوط"])
+        with t_all: render_table(agg_eq)
+        with t_loss: render_table(loss_df)
+        with t_gain: render_table(gain_df)
+        with t_zero: render_table(zero_df)
 
         st.download_button(
             "📥 تحميل تقرير الجرد اليومي المدمج (Excel)",
-            convert_multi_sheets_to_excel({
-                "الكل": agg_eq,
-                "الفقد": agg_eq[agg_eq["الفرق (دفتري - فعلي)"] > 0],
-                "الزيادة": agg_eq[agg_eq["الفرق (دفتري - فعلي)"] < 0],
-                "المظبوط": agg_eq[agg_eq["الفرق (دفتري - فعلي)"] == 0],
-            }),
+            convert_multi_sheets_to_excel({"الكل": agg_eq, "الفقد": loss_df, "الزيادة": gain_df, "المظبوط": zero_df}),
             "تقرير_الجرد_اليومي_المدمج.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
@@ -424,104 +430,51 @@ elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
         st.info("👈 ارفع ملفات الجرد اليومي لعرض النتائج بالعربي.")
 
 # ---------------------------------------------------------
-# 3. ملفات الفروقات (المخزن والمحل) — تقرير مستقل لكل جهة
+# 3. ملفات الفروقات (المخزن والمحل)
 # ---------------------------------------------------------
 elif main_mode == "📊 ملفات الفروقات (المخزن والمحل)":
     st.subheader("📊 ملفات الفروقات (تقرير مستقل لكل جهة)")
-    report_target = st.radio(
-        "اختر التقرير المطلوب فتحه:",
-        ["🏭 تقرير فروقات المخزن", "🏪 تقرير فروقات المحل"],
-        horizontal=True,
-    )
-
-    if report_target == "🏭 تقرير فروقات المخزن":
-        wh_files = st.file_uploader("🏭 ارفع ملفات فروقات المخزن:", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="var_wh_only")
-        if wh_files:
-            df_wh = agg_counted(load_counted_files(wh_files, "المخزن"))
-            c1, c2, c3 = st.columns(3)
-            c1.metric("أصناف المخزن", f"{len(df_wh):,}")
-            c2.metric("إجمالي الدفتري", fmt_num(df_wh["الكمية الدفترية"].sum()))
-            c3.metric("الفرق (دفتري - فعلي)", fmt_num(df_wh["الفرق (دفتري - فعلي)"].sum()))
-
-            sub1, sub2, sub3 = st.tabs(["📋 الكل", "📉 الفقد", "➕ الزيادة"])
-            with sub1:
-                render_table(df_wh)
-            with sub2:
-                render_table(df_wh[df_wh["الفرق (دفتري - فعلي)"] > 0])
-            with sub3:
-                render_table(df_wh[df_wh["الفرق (دفتري - فعلي)"] < 0])
-
-            st.download_button(
-                "📥 تحميل تقرير فروقات المخزن (Excel)",
-                convert_multi_sheets_to_excel({
-                    "المخزن_الكل": df_wh,
-                    "المخزن_الفقد": df_wh[df_wh["الفرق (دفتري - فعلي)"] > 0],
-                    "المخزن_الزيادة": df_wh[df_wh["الفرق (دفتري - فعلي)"] < 0],
-                }),
-                "تقرير_فروقات_المخزن.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-        else:
-            st.info("👈 ارفع ملفات فروقات المخزن لعرض خاناته.")
+    report_target = st.radio("اختر التقرير المطلوب فتحه:", ["🏭 تقرير فروقات المخزن", "🏪 تقرير فروقات المحل"], horizontal=True)
+    files_key = "var_wh_only" if "المخزن" in report_target else "var_shop_only"
+    loc_label = "المخزن" if "المخزن" in report_target else "المحل"
+    up_files = st.file_uploader(f"📁 ارفع ملفات فروقات {loc_label}:", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key=files_key)
+    if up_files:
+        df_loc = agg_counted(load_counted_files(up_files, loc_label))
+        c1, c2, c3 = st.columns(3)
+        c1.metric(f"أصناف {loc_label}", f"{len(df_loc):,}")
+        c2.metric("إجمالي الدفتري", fmt_num(df_loc["الكمية الدفترية"].sum()))
+        c3.metric("الفرق (دفتري - فعلي)", fmt_num(df_loc["الفرق (دفتري - فعلي)"].sum()))
+        sub1, sub2, sub3 = st.tabs(["📋 الكل", "📉 الفقد", "➕ الزيادة"])
+        with sub1: render_table(df_loc)
+        with sub2: render_table(df_loc[df_loc["الفرق (دفتري - فعلي)"] > 0])
+        with sub3: render_table(df_loc[df_loc["الفرق (دفتري - فعلي)"] < 0])
+        st.download_button(
+            f"📥 تحميل تقرير فروقات {loc_label} (Excel)",
+            convert_multi_sheets_to_excel({
+                f"{loc_label}_الكل": df_loc,
+                f"{loc_label}_الفقد": df_loc[df_loc["الفرق (دفتري - فعلي)"] > 0],
+                f"{loc_label}_الزيادة": df_loc[df_loc["الفرق (دفتري - فعلي)"] < 0],
+            }),
+            f"تقرير_فروقات_{loc_label}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     else:
-        shop_files = st.file_uploader("🏪 ارفع ملفات فروقات المحل:", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="var_shop_only")
-        if shop_files:
-            df_shop = agg_counted(load_counted_files(shop_files, "المحل"))
-            c1, c2, c3 = st.columns(3)
-            c1.metric("أصناف المحل", f"{len(df_shop):,}")
-            c2.metric("إجمالي الدفتري", fmt_num(df_shop["الكمية الدفترية"].sum()))
-            c3.metric("الفرق (دفتري - فعلي)", fmt_num(df_shop["الفرق (دفتري - فعلي)"].sum()))
-
-            sub1, sub2, sub3 = st.tabs(["📋 الكل", "📉 الفقد", "➕ الزيادة"])
-            with sub1:
-                render_table(df_shop)
-            with sub2:
-                render_table(df_shop[df_shop["الفرق (دفتري - فعلي)"] > 0])
-            with sub3:
-                render_table(df_shop[df_shop["الفرق (دفتري - فعلي)"] < 0])
-
-            st.download_button(
-                "📥 تحميل تقرير فروقات المحل (Excel)",
-                convert_multi_sheets_to_excel({
-                    "المحل_الكل": df_shop,
-                    "المحل_الفقد": df_shop[df_shop["الفرق (دفتري - فعلي)"] > 0],
-                    "المحل_الزيادة": df_shop[df_shop["الفرق (دفتري - فعلي)"] < 0],
-                }),
-                "تقرير_فروقات_المحل.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
-        else:
-            st.info("👈 ارفع ملفات فروقات المحل لعرض خاناته.")
+        st.info(f"👈 ارفع ملفات فروقات {loc_label} لعرض خاناته.")
 
 # ---------------------------------------------------------
 # 4. جرد ومقارنة الفوارق (تقرير الفوارق الرئيسي)
 # ---------------------------------------------------------
-else:
+elif main_mode == "⚖️ جرد ومقارنة الفوارق":
     st.subheader("⚖️ تقرير الفوارق الرئيسي (متابعة المشاكل وتقارير الأسبوع)")
-    st.caption("ارفع شيت الفوارق الرئيسي وشيتات تقارير الأسبوع لمعرفة المتبقي (اللي لسه مخلصش) واللي تم حله.")
-
     col_main, col_week = st.columns(2)
     with col_main:
-        main_diff_file = st.file_uploader(
-            "📄 1. شيت الفوارق الرئيسي (المشاكل):",
-            type=["xlsx", "xls", "csv"],
-            accept_multiple_files=False,
-            key="main_diff_sheet"
-        )
+        main_diff_file = st.file_uploader("📄 1. شيت الفوارق الرئيسي (المشاكل):", type=["xlsx", "xls", "csv"], accept_multiple_files=False, key="main_diff_sheet")
     with col_week:
-        week_report_files = st.file_uploader(
-            "🗂️ 2. شيتات تقارير الأسبوع (متعدد):",
-            type=["xlsx", "xls", "csv"],
-            accept_multiple_files=True,
-            key="week_diff_sheets"
-        )
+        week_report_files = st.file_uploader("🗂️ 2. شيتات تقارير الأسبوع (متعدد):", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="week_diff_sheets")
 
     resolve_mode = st.radio(
         "اعتبار المشكلة «تم حلها» عند:",
-        [
-            "ظهور الصنف في تقارير الأسبوع مع فرق = 0 (أو تطابق)",
-            "مجرد ظهور الصنف في تقارير الأسبوع بأي كمية",
-        ],
+        ["ظهور الصنف في تقارير الأسبوع مع فرق = 0 (أو تطابق)", "مجرد ظهور الصنف في تقارير الأسبوع بأي كمية"],
         horizontal=True,
         key="resolve_mode_radio"
     )
@@ -529,54 +482,24 @@ else:
     if main_diff_file and week_report_files:
         df_main = agg_counted(load_counted_files([main_diff_file], "الفوارق الرئيسي"))
         df_week = agg_counted(load_counted_files(week_report_files, "تقارير الأسبوع"))
-
         merged_tracker = pd.merge(
             df_main,
-            df_week[["رمز الصنف", "الباركود", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "عدد السطور"]].rename(
-                columns={
-                    "الباركود": "باركود الأسبوع",
-                    "الصنف": "صنف الأسبوع",
-                    "الكمية الدفترية": "دفتري الأسبوع",
-                    "الكمية المجرودة": "مجرود الأسبوع",
-                    "الفرق (دفتري - فعلي)": "فرق الأسبوع",
-                    "عدد السطور": "مرات الظهور بالأسبوع",
-                }
+            df_week[["كود صنف", "الصنف", "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)"]].rename(
+                columns={"الصنف": "صنف الأسبوع", "الكمية الدفترية": "دفتري الأسبوع", "الكمية المجرودة": "مجرود الأسبوع", "الفرق (دفتري - فعلي)": "فرق الأسبوع"}
             ),
-            on="رمز الصنف",
-            how="left"
+            on="كود صنف", how="left"
         )
-
-        merged_tracker["الصنف"] = [
-            first_non_empty([a, b]) for a, b in zip(merged_tracker["الصنف"], merged_tracker["صنف الأسبوع"])
-        ]
-        merged_tracker["الباركود"] = [
-            first_non_empty([a, b]) for a, b in zip(merged_tracker["الباركود"], merged_tracker["باركود الأسبوع"])
-        ]
-        merged_tracker = merged_tracker.drop(columns=["صنف الأسبوع", "باركود الأسبوع"])
-
-        ordered_cols = [
-            "رمز الصنف", "الصنف", "الباركود",
-            "الكمية الدفترية", "الكمية المجرودة", "الفرق (دفتري - فعلي)", "عدد السطور", "الحالة",
-            "دفتري الأسبوع", "مجرود الأسبوع", "فرق الأسبوع", "مرات الظهور بالأسبوع",
-        ]
-        merged_tracker = merged_tracker[[c for c in ordered_cols if c in merged_tracker.columns]]
-
-        merged_tracker["مرات الظهور بالأسبوع"] = merged_tracker["مرات الظهور بالأسبوع"].fillna(0).astype(int)
-        merged_tracker["فرق الأسبوع"] = merged_tracker["فرق الأسبوع"].apply(
-            lambda x: parse_number(x) if pd.notna(x) else None
-        )
+        merged_tracker["الصنف"] = [first_non_empty([a, b]) for a, b in zip(merged_tracker["الصنف"], merged_tracker["صنف الأسبوع"])]
+        merged_tracker = merged_tracker.drop(columns=["صنف الأسبوع"])
+        merged_tracker["مرات الظهور بالأسبوع"] = merged_tracker["فرق الأسبوع"].notna().astype(int)
+        merged_tracker["فرق الأسبوع"] = merged_tracker["فرق الأسبوع"].apply(lambda x: smart_num_for_excel(x) if pd.notna(x) else None)
 
         if resolve_mode.startswith("ظهور الصنف"):
-            is_resolved = (merged_tracker["مرات الظهور بالأسبوع"] > 0) & (
-                merged_tracker["فرق الأسبوع"].fillna(999999).abs() < 1e-4
-            )
+            is_resolved = (merged_tracker["مرات الظهور بالأسبوع"] > 0) & (merged_tracker["فرق الأسبوع"].fillna(999999).abs() < 1e-4)
         else:
             is_resolved = merged_tracker["مرات الظهور بالأسبوع"] > 0
 
-        merged_tracker["حالة المتابعة"] = is_resolved.map(
-            lambda ok: "تم الحل" if ok else "لسه مخلصش"
-        )
-
+        merged_tracker["حالة المتابعة"] = is_resolved.map(lambda ok: "تم الحل" if ok else "لسه مخلصش")
         df_pending = merged_tracker[merged_tracker["حالة المتابعة"] == "لسه مخلصش"].copy()
         df_resolved = merged_tracker[merged_tracker["حالة المتابعة"] == "تم الحل"].copy()
 
@@ -585,27 +508,105 @@ else:
         m2.metric("الناقص / لسه مخلصش", f"{len(df_pending):,}")
         m3.metric("تم حلها / تسويتها", f"{len(df_resolved):,}")
 
-        tab_pending, tab_resolved, tab_all_track = st.tabs([
-            "⏳ الناقص (لسه مخلصش)",
-            "✅ تم حلها / تسويتها",
-            "📋 التقرير الرئيسي الكامل",
-        ])
-        with tab_pending:
-            render_table(df_pending)
-        with tab_resolved:
-            render_table(df_resolved)
-        with tab_all_track:
-            render_table(merged_tracker)
+        tab_pending, tab_resolved, tab_all_track = st.tabs(["⏳ الناقص (لسه مخلصش)", "✅ تم حلها / تسويتها", "📋 التقرير الرئيسي الكامل"])
+        with tab_pending: render_table(df_pending)
+        with tab_resolved: render_table(df_resolved)
+        with tab_all_track: render_table(merged_tracker)
 
         st.download_button(
             "📥 تحميل تقرير الفوارق الرئيسي (Excel)",
-            convert_multi_sheets_to_excel({
-                "الناقص_لسه_مخلصش": df_pending,
-                "تم_حلها": df_resolved,
-                "التقرير_الرئيسي_الكامل": merged_tracker,
-            }),
+            convert_multi_sheets_to_excel({"الناقص_لسه_مخلصش": df_pending, "تم_حلها": df_resolved, "التقرير_الرئيسي_الكامل": merged_tracker}),
             "تقرير_الفوارق_الرئيسي.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
     else:
         st.info("👈 ارفع شيت الفوارق الرئيسي في الخانة الأولى، وشيتات تقارير الأسبوع في الخانة الثانية.")
+
+# ---------------------------------------------------------
+# 5. كميات الأسبوع (حسب المجموعة)
+# ---------------------------------------------------------
+else:
+    st.subheader("📦 كميات الأسبوع (مطابقة المجموعات مع شيت الفوارق)")
+    st.caption("ارفع شيت المجموعات (الكود / الوصف / وصف المجموعة) وشيت الفوارق لربط كل صنف بمجموعته وعرض مجموع الفرق بجوار الفرق.")
+
+    c_grp, c_diff = st.columns(2)
+    with c_grp:
+        group_file = st.file_uploader("🗂️ شيت المجموعات (مجمو.xlsx):", type=["xlsx", "xls", "csv"], accept_multiple_files=False, key="wk_group_file")
+    with c_diff:
+        diff_files = st.file_uploader("📄 شيتات الفوارق / الأسبوع (متعدد):", type=["xlsx", "xls", "csv"], accept_multiple_files=True, key="wk_diff_files")
+
+    if group_file and diff_files:
+        code_to_group = load_groups_map(group_file)
+        raw_df = load_counted_files(diff_files, "كميات الأسبوع")
+
+        if raw_df.empty:
+            st.warning("لم يتم العثور على بيانات صالحة في شيتات الفوارق.")
+        else:
+            raw_df["المجموعة"] = raw_df["كود صنف"].map(code_to_group).fillna("غير مصنف")
+
+            # تجميع على مستوى الصنف مع الحفاظ على اسم الصنف والفرق
+            items_rows = []
+            for key, grp in raw_df.groupby("المفتاح", sort=False):
+                book_v = latest_book_value(grp)
+                act_v = parse_number(grp["الكمية المجرودة"].sum())
+                diff_v = parse_number(grp["الكمية الدفترية"].sum() - act_v) if "إجمالي الدفتري" in grp.columns or len(grp) == 1 else parse_number(grp["الفرق (دفتري - فعلي)"].sum())
+                if "الفرق (دفتري - فعلي)" not in grp.columns or grp["الفرق (دفتري - فعلي)"].isna().all():
+                    diff_v = parse_number(book_v - act_v)
+                grp_name = first_non_empty(grp["المجموعة"]) or "غير مصنف"
+                items_rows.append({
+                    "كود صنف": first_non_empty(grp["كود صنف"]) or key,
+                    "الصنف": first_non_empty(grp["الصنف"]),
+                    "المجموعة": grp_name,
+                    "الكمية الدفترية": smart_num_for_excel(book_v),
+                    "الكمية المجرودة": smart_num_for_excel(act_v),
+                    "الفرق (دفتري - فعلي)": smart_num_for_excel(diff_v),
+                    "الحالة": "فقد" if diff_v > 0 else ("زيادة" if diff_v < 0 else "مظبوط"),
+                })
+            items_df = pd.DataFrame(items_rows)
+
+            group_summary = (
+                items_df.groupby("المجموعة", as_index=False)
+                .agg(
+                    عدد_الأصناف=("كود صنف", "count"),
+                    مجموع_الفرق=("الفرق (دفتري - فعلي)", "sum"),
+                )
+                .sort_values(by="مجموع_الفرق", ascending=False)
+                .reset_index(drop=True)
+            )
+            group_summary["مجموع_الفرق"] = group_summary["مجموع_الفرق"].apply(smart_num_for_excel)
+            grp_total_map = dict(zip(group_summary["المجموعة"], group_summary["مجموع_الفرق"]))
+
+            items_df["مجموع الفرق للمجموعة"] = items_df["المجموعة"].map(grp_total_map).apply(smart_num_for_excel)
+            items_df = items_df[[
+                "كود صنف", "الصنف", "المجموعة",
+                "الكمية الدفترية", "الكمية المجرودة",
+                "الفرق (دفتري - فعلي)", "مجموع الفرق للمجموعة", "الحالة"
+            ]].sort_values(by=["مجموع الفرق للمجموعة", "الفرق (دفتري - فعلي)"], ascending=[False, False]).reset_index(drop=True)
+
+            matched_count = int((items_df["المجموعة"] != "غير مصنف").sum())
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("عدد الأصناف", f"{len(items_df):,}")
+            m2.metric("مطابق مع المجموعات", f"{matched_count:,}")
+            m3.metric("عدد المجموعات", f"{len(group_summary):,}")
+            m4.metric("إجمالي الفرق", fmt_num(items_df["الفرق (دفتري - فعلي)"].sum()))
+
+            selected_group = st.selectbox("فلترة حسب المجموعة:", ["الكل"] + group_summary["المجموعة"].tolist())
+            view_df = items_df if selected_group == "الكل" else items_df[items_df["المجموعة"] == selected_group]
+
+            t_items, t_groups = st.tabs(["📋 الأصناف مع مجموع المجموعة", "🗂️ ملخص المجموعات"])
+            with t_items:
+                render_table(view_df)
+            with t_groups:
+                render_table(group_summary)
+
+            st.download_button(
+                "📥 تحميل تقرير كميات الأسبوع (Excel)",
+                convert_multi_sheets_to_excel({
+                    "الأصناف_والمجموعات": items_df,
+                    "ملخص_المجموعات": group_summary,
+                }),
+                "تقرير_كميات_الأسبوع_حسب_المجموعة.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+    else:
+        st.info("👈 ارفع شيت المجموعات (`مجمو.xlsx`) وشيت الفوارق (`شيت فوارق.xlsx`) لبدء المطابقة.")
