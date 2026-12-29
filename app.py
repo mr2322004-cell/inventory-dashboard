@@ -90,17 +90,22 @@ def fmt_num(val):
     return f"{int(v):,}" if float(v).is_integer() else f"{v:,.2f}"
 
 def latest_book_value(group_df):
+    """يرجع أحدث كمية دفترية بدون جمعها (حسب التاريخ ثم ترتيب السطور/الملفات)."""
     if group_df.empty:
         return 0.0
     work = group_df.copy()
+    work["_row_order"] = range(len(work))
     if "التاريخ" in work.columns and work["التاريخ"].astype(str).str.strip().ne("").any():
         work["_dt"] = pd.to_datetime(work["التاريخ"], errors="coerce")
-        work = work.sort_values(by=["_dt"], ascending=True, na_position="first")
-    for v in reversed(work["الكمية الدفترية"].tolist()):
-        num = parse_number(v)
-        if num != 0.0 or v == 0.0:
-            return num
-    return 0.0
+        work = work.sort_values(by=["_dt", "_row_order"], ascending=[True, True], na_position="first")
+    else:
+        work = work.sort_values(by="_row_order", ascending=True)
+
+    vals = [parse_number(v) for v in work["الكمية الدفترية"].tolist()]
+    for v in reversed(vals):
+        if abs(v) > 1e-9:
+            return v
+    return vals[-1] if vals else 0.0
 
 def extract_prefix_code(detail):
     if pd.isna(detail):
