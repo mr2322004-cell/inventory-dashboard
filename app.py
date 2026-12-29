@@ -373,7 +373,6 @@ if main_mode == "📋 تقارير الجرد السنوي المدمجة":
         merged["الصنف"] = [first_non_empty([a, b]) for a, b in zip(merged["الصنف_x"], merged["الصنف_y"])]
         for col in ["دفتري المحل", "فعلي المحل", "دفتري المخزن", "فعلي المخزن"]:
             merged[col] = merged[col].fillna(0).apply(smart_num_for_excel)
-        # عدم جمع الكمية الدفترية: أخذ أحدث/أعلى قيمة دفترية متاحة بدون جمع
         merged["الكمية الدفترية"] = [
             smart_num_for_excel(latest_book_from_pair(s, w))
             for s, w in zip(merged["دفتري المحل"], merged["دفتري المخزن"])
@@ -418,22 +417,41 @@ if main_mode == "📋 تقارير الجرد السنوي المدمجة":
         st.info("👈 اختر التبويب المناسب بالأعلى وارفع الشيتات لبدء الدمج.")
 
 # ---------------------------------------------------------
-# 2. معادلة الجرد اليومي المدمج
+# 2. معادلة الجرد اليومي المدمج (بدون كمية دفترية)
 # ---------------------------------------------------------
 elif main_mode == "🧮 معادلة الجرد اليومي المدمج":
     st.subheader("🧮 معادلة الجرد اليومي المدمج")
-    eq_files = st.file_uploader("📁 ارفع ملفات الجرد اليومي (يقبل ملف أو أكثر):", type=["csv", "xlsx", "xls"], accept_multiple_files=True, key="eq_files")
+    eq_files = st.file_uploader(
+        "📁 ارفع ملفات الجرد اليومي (يقبل ملف أو أكثر):",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True,
+        key="eq_files",
+    )
     if eq_files:
-        agg_eq = agg_counted(load_counted_files(eq_files, "الجرد اليومي"))
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("عدد الأصناف", f"{len(agg_eq):,}")
-        c2.metric("إجمالي الدفتري", fmt_num(agg_eq["الكمية الدفترية"].sum()))
-        c3.metric("إجمالي المجرود", fmt_num(agg_eq["الكمية المجرودة"].sum()))
-        c4.metric("الفرق (دفتري - فعلي)", fmt_num(agg_eq["الفرق (دفتري - فعلي)"].sum()))
+        raw_eq = load_counted_files(eq_files, "الجرد اليومي")
+        rows_eq = []
+        for key, grp in raw_eq.groupby("المفتاح", sort=False):
+            act_v = parse_number(grp["الكمية المجرودة"].sum())
+            has_diff = "الفرق (دفتري - فعلي)" in grp.columns and grp["الفرق (دفتري - فعلي)"].notna().any()
+            diff_v = parse_number(grp["الفرق (دفتري - فعلي)"].sum()) if has_diff else parse_number(-act_v)
+            rows_eq.append({
+                "كود صنف": first_non_empty(grp["كود صنف"]) or key,
+                "الصنف": first_non_empty(grp["الصنف"]),
+                "الكمية المجرودة": smart_num_for_excel(act_v),
+                "الفرق": smart_num_for_excel(diff_v),
+                "الحالة": "فقد" if diff_v > 0 else ("زيادة" if diff_v < 0 else "مظبوط"),
+            })
+        agg_eq = pd.DataFrame(rows_eq, columns=["كود صنف", "الصنف", "الكمية المجرودة", "الفرق", "الحالة"])
+        agg_eq = agg_eq.sort_values(by="الفرق", ascending=False).reset_index(drop=True)
 
-        loss_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] > 0]
-        gain_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] < 0]
-        zero_df = agg_eq[agg_eq["الفرق (دفتري - فعلي)"] == 0]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("عدد الأصناف", f"{len(agg_eq):,}")
+        c2.metric("إجمالي المجرود", fmt_num(agg_eq["الكمية المجرودة"].sum()))
+        c3.metric("إجمالي الفرق", fmt_num(agg_eq["الفرق"].sum()))
+
+        loss_df = agg_eq[agg_eq["الفرق"] > 0]
+        gain_df = agg_eq[agg_eq["الفرق"] < 0]
+        zero_df = agg_eq[agg_eq["الفرق"] == 0]
         t_all, t_loss, t_gain, t_zero = st.tabs(["📋 الكل", "📉 الفقد", "➕ الزيادة", "✅ المظبوط"])
         with t_all: render_table(agg_eq)
         with t_loss: render_table(loss_df)
