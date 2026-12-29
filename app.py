@@ -107,6 +107,16 @@ def latest_book_value(group_df):
             return v
     return vals[-1] if vals else 0.0
 
+def latest_book_from_pair(shop_val, wh_val):
+    """لا يجمع دفتري المحل والمخزن؛ يأخذ أحدث/أعلى قيمة غير صفرية متاحة."""
+    s_num = parse_number(shop_val)
+    w_num = parse_number(wh_val)
+    if abs(w_num) > 1e-9 and abs(s_num) <= 1e-9:
+        return w_num
+    if abs(s_num) > 1e-9 and abs(w_num) <= 1e-9:
+        return s_num
+    return s_num if abs(s_num) > 1e-9 else w_num
+
 def extract_prefix_code(detail):
     if pd.isna(detail):
         return ""
@@ -363,7 +373,11 @@ if main_mode == "📋 تقارير الجرد السنوي المدمجة":
         merged["الصنف"] = [first_non_empty([a, b]) for a, b in zip(merged["الصنف_x"], merged["الصنف_y"])]
         for col in ["دفتري المحل", "فعلي المحل", "دفتري المخزن", "فعلي المخزن"]:
             merged[col] = merged[col].fillna(0).apply(smart_num_for_excel)
-        merged["الكمية الدفترية"] = [smart_num_for_excel(a + b) for a, b in zip(merged["دفتري المحل"], merged["دفتري المخزن"])]
+        # عدم جمع الكمية الدفترية: أخذ أحدث/أعلى قيمة دفترية متاحة بدون جمع
+        merged["الكمية الدفترية"] = [
+            smart_num_for_excel(latest_book_from_pair(s, w))
+            for s, w in zip(merged["دفتري المحل"], merged["دفتري المخزن"])
+        ]
         merged["الكمية المجرودة"] = [smart_num_for_excel(a + b) for a, b in zip(merged["فعلي المحل"], merged["فعلي المخزن"])]
         merged["الفرق (دفتري - فعلي)"] = [smart_num_for_excel(a - b) for a, b in zip(merged["الكمية الدفترية"], merged["الكمية المجرودة"])]
         merged["الحالة"] = merged["الفرق (دفتري - فعلي)"].apply(lambda x: "فقد" if x > 0 else ("زيادة" if x < 0 else "مظبوط"))
